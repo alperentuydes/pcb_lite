@@ -6,6 +6,7 @@
 #include "Layers.h"
 #include "SchematicScene.h"
 
+#include <QQuickWidget>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
@@ -25,6 +26,7 @@
 #include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <QQuickItem>
 
 pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 {
@@ -248,7 +250,7 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 			QToolBar* threeDToolBar = new QToolBar();
 			QAction* threeDTabCylinderAction = threeDToolBar->addAction("Cylinder");
 			QAction* threeDTabRectangleAction = threeDToolBar->addAction("Rectangle");
-			QAction* threeDTabTriangleAction = threeDToolBar->addAction("Triangle");
+			QAction* threeDTabSphereAction = threeDToolBar->addAction("Sphere");
 
 			QWidget* threeDSpacer = new QWidget();
 			threeDSpacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -260,9 +262,13 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 			selectStepFileButton->setStyleSheet("padding: 0px 12px;");
 			threeDToolBar->addWidget(selectStepFileButton);
 
-			QFrame* threeDViewport = new QFrame();
-			threeDViewport->setFrameShape(QFrame::StyledPanel); // 3B görüntüleme alanının arka plandan ayrılması için etrafına işletim sistemiyle uyumlu, temiz bir sınır çizgisi ekler.
-			threeDViewport->setStyleSheet("background-color: #1e1e1e; border: 1px solid #3c3c3c;");
+			// 3D Görüntüleme Alanı (QQuickWidget)
+			QQuickWidget* threeDViewport = new QQuickWidget();
+			threeDViewport->setResizeMode(QQuickWidget::SizeRootObjectToView);
+			threeDViewport->setContextMenuPolicy(Qt::PreventContextMenu);
+			threeDViewport->setMouseTracking(true);
+			threeDViewport->setFocusPolicy(Qt::StrongFocus);
+			threeDViewport->setSource(QUrl("qrc:/pcb_lite/Component3DEditor.qml"));
 
 			QVBoxLayout* threeDLayout = new QVBoxLayout();
 			threeDLayout->setContentsMargins(0, 0, 0, 0);
@@ -549,17 +555,67 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 			);
 
 			// --- 4.4. 3D Araç Çubuğu Bağlantıları ---
+			auto add3DShapeToScene = [threeDViewport](const QString& shapeType) {
+				if (QQuickItem* rootObj = threeDViewport->rootObject())
+				{
+					QMetaObject::invokeMethod(
+						rootObj,
+						"addShape",
+						Q_ARG(QVariant, shapeType)
+					);
+				}
+				};
+
+			connect(
+				threeDTabCylinderAction,
+				&QAction::triggered,
+				&dialog,
+				[add3DShapeToScene]() {
+					add3DShapeToScene("Cylinder");
+				}
+			);
+
+			connect(
+				threeDTabRectangleAction,
+				&QAction::triggered,
+				&dialog,
+				[add3DShapeToScene]() {
+					add3DShapeToScene("Rectangle");
+				}
+			);
+
+			connect(
+				threeDTabSphereAction,
+				&QAction::triggered,
+				&dialog,
+				[add3DShapeToScene]() {
+					add3DShapeToScene("Sphere");
+				}
+			);
+
 			connect(
 				selectStepFileButton,
 				&QPushButton::clicked,
 				&dialog,
-				[&dialog]() {
+				[&dialog, threeDViewport]() {
 					QString filePath = QFileDialog::getOpenFileName(
 						&dialog,
 						"Select STEP File",
 						"",
 						"STEP Files (*.step *.stp)"
 					);
+
+					if (!filePath.isEmpty())
+					{
+						if (QQuickItem* rootObj = threeDViewport->rootObject())
+						{
+							QMetaObject::invokeMethod(
+								rootObj,
+								"addStepModel",
+								Q_ARG(QVariant, filePath)
+							);
+						}
+					}
 				}
 			);
 

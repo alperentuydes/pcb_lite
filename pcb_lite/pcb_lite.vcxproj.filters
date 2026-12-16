@@ -70,6 +70,9 @@
     <ClCompile Include="FootprintDrawingState.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="StepMeshGeometry.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="ComponentLibrary.h">
@@ -105,5 +108,16 @@
     <ClInclude Include="FootprintDrawingState.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="Component3DEditor.qml">
+      <Filter>Source Files</Filter>
+    </None>
+    <None Include="vcpkg.json" />
+  </ItemGroup>
+  <ItemGroup>
+    <QtMoc Include="StepMeshGeometry.h">
+      <Filter>Header Files</Filter>
+    </QtMoc>
   </ItemGroup>
 </Project>

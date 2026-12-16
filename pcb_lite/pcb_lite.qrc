@@ -1,4 +1,5 @@
 <RCC>
-    <qresource prefix="pcb_lite">
+    <qresource prefix="/pcb_lite">
+        <file>Component3DEditor.qml</file>
     </qresource>
 </RCC>
