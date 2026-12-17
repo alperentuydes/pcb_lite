@@ -21,7 +21,7 @@ Item {
     property real lastY: 0
 
     // 2D Footprint sahnesi ile 3D zemin arasındaki ölçek çarpanı
-    property real footprintScale: 0.1
+    property real footprintScale: 0.015
 
     function updateCameraPosition() {
         var yawRad = camYaw * Math.PI / 180.0
@@ -84,6 +84,76 @@ Item {
         }
     }
 
+function clearAllModels() {
+        selectedModel = null
+        shapeCount = 0
+        for (var i = originNode.children.length - 1; i >= 0; i--) {
+            var child = originNode.children[i]
+            if (child.objectName === "draggablePart") {
+                child.destroy()
+            }
+        }
+    }
+
+    // Sahnedeki tüm 3D parçaları C++'a kaydetmek üzere dizi olarak döndürür
+    function exportModels() {
+        var result = []
+        for (var i = 0; i < originNode.children.length; i++) {
+            var child = originNode.children[i]
+            if (child.objectName !== "draggablePart")
+                continue
+
+            result.push({
+                "type": child.partType || "STEP",
+                "stepFilePath": child.stepPath || "",
+                "posX": child.position.x,
+                "posY": child.position.y,
+                "posZ": child.position.z,
+                "scaleX": child.scale.x,
+                "scaleY": child.scale.y,
+                "scaleZ": child.scale.z,
+                "rotX": child.eulerRotation.x,
+                "rotY": child.eulerRotation.y,
+                "rotZ": child.eulerRotation.z,
+                "color": child.customColor.toString()
+            })
+        }
+        return result
+    }
+
+    // Kayıtlı bir bileşeni açarken 3D modelleri sahneye geri yükler
+    function importModels(models) {
+        clearAllModels()
+        for (var i = 0; i < models.length; i++) {
+            var m = models[i]
+            var comp = null
+            var props = {
+                "position": Qt.vector3d(m.posX, m.posY, m.posZ),
+                "scale": Qt.vector3d(m.scaleX, m.scaleY, m.scaleZ),
+                "eulerRotation": Qt.vector3d(m.rotX, m.rotY, m.rotZ),
+                "customColor": m.color
+            }
+
+            if (m.type === "STEP") {
+                comp = stepComp
+                props["stepPath"] = m.stepFilePath
+            } else if (m.type === "Cylinder") {
+                comp = cylinderComp
+            } else if (m.type === "Rectangle") {
+                comp = cubeComp
+            } else if (m.type === "Cone") {
+                comp = coneComp
+            } else if (m.type === "Sphere") {
+                comp = sphereComp
+            }
+
+            if (comp) {
+                comp.createObject(originNode, props)
+                shapeCount++
+            }
+        }
+    }
+
     function deleteSelected() {
         if (selectedModel) {
             var target = selectedModel
@@ -112,8 +182,14 @@ Item {
             var p = pads[i]
             var posX = p.x * footprintScale
             var posZ = p.y * footprintScale
-            var sizeX = Math.max(0.1, p.width * footprintScale)
-            var sizeZ = Math.max(0.1, p.height * footprintScale)
+            var sizeX = Math.max(0.08, p.width * footprintScale)
+            var sizeZ = Math.max(0.08, p.height * footprintScale)
+
+            if (p.isRound) {
+                var diameter = Math.min(sizeX, sizeZ)
+                sizeX = diameter
+                sizeZ = diameter
+            }
 
             padOverlayComp.createObject(footprintOverlayNode, {
                 "position": Qt.vector3d(posX, 0.02, posZ),

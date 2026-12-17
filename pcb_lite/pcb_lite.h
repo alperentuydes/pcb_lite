@@ -1,7 +1,12 @@
 ﻿#pragma once
 
 #include <QtWidgets/QMainWindow>
+#include <QList>
+#include <QTreeWidget>
+#include <qgraphicsview.h>
+#include <qgraphicsscene.h>
 #include "ui_pcb_lite.h"
+#include "ComponentLibrary.h"
 
 class pcb_lite : public QMainWindow
 {
@@ -11,15 +16,29 @@ public:
     pcb_lite(QWidget *parent = nullptr);
     ~pcb_lite();
 
-private:
-    Ui::pcb_liteClass ui;
+    QTabWidget* m_projectTabWidget = nullptr;
 
-protected:
-    //bool eventFilter(QObject* watched, QEvent* event) override;
-    // protected → Sınıfın kendisinden ve türetilmiş sınıflardan erişilebilir.
-    // eventFilter, Qt'nin QObject sınıfından gelen sanal (virtual) bir fonksiyondur.
-    // QObject* watched → Hangi nesnenin olayını yakaladığımızı belirtir.
-    // QEvent* event → QEvent* event (Örneğin kullanıcı X butonuna bastığında bir kapatma olayı meydana gelebilir.)
+private:
+    void reloadComponentsDock();
+
+    Ui::pcb_liteClass ui;
+    QList<ComponentLibrary> m_savedComponents;
+    QTreeWidget* m_componentsTree = nullptr;
+    QString projectNameGeneral;
+    QString projectFilePathGeneral;
+
+    void removeComponentByID(const QString& id);
+    void createTab(const QString& projectNameGeneral, const QString& projectFilePathGeneral, QTabWidget* tabWidget);
+    bool checkMiddleWidget();
+
 
 };
 
+class pcb_lite_scene : public QGraphicsScene
+{
+public:
+    explicit pcb_lite_scene(QObject* parent = nullptr) : QGraphicsScene(parent) {}
+
+protected:
+    void drawBackground(QPainter* painter, const QRectF& rect) override;
+};
