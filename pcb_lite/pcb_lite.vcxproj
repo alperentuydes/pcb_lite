@@ -108,6 +108,7 @@
     <ClCompile Include="FootprintScene.cpp" />
     <ClCompile Include="GraphicElement.cpp" />
     <ClCompile Include="Layers.cpp" />
+    <ClCompile Include="PcbLiteSchematicDrawingState.cpp" />
     <ClCompile Include="Pin.cpp" />
     <ClCompile Include="SchematicScene.cpp" />
     <ClCompile Include="StepMeshGeometry.cpp" />
@@ -116,7 +117,12 @@
     <QtUic Include="pcb_lite.ui" />
     <QtMoc Include="pcb_lite.h" />
     <ClCompile Include="ComponentLibrary.cpp" />
-    <ClCompile Include="pcb_lite.cpp" />
+    <ClCompile Include="pcb_lite.cpp">
+      <DynamicSource Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">input</DynamicSource>
+      <QtMocFileName Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">%(Filename).moc</QtMocFileName>
+      <DynamicSource Condition="'$(Configuration)|$(Platform)'=='Release|x64'">input</DynamicSource>
+      <QtMocFileName Condition="'$(Configuration)|$(Platform)'=='Release|x64'">%(Filename).moc</QtMocFileName>
+    </ClCompile>
     <ClCompile Include="main.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -127,6 +133,7 @@
     <ClInclude Include="FootprintScene.h" />
     <ClInclude Include="GraphicElement.h" />
     <ClInclude Include="Layers.h" />
+    <ClInclude Include="PcbLiteSchematicDrawingState.h" />
     <ClInclude Include="Pin.h" />
     <ClInclude Include="PinGraphicsItem.h" />
     <ClInclude Include="SchematicScene.h" />

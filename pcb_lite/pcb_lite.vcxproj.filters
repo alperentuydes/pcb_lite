@@ -32,9 +32,6 @@
     <QtMoc Include="pcb_lite.h">
       <Filter>Header Files</Filter>
     </QtMoc>
-    <ClCompile Include="pcb_lite.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp">
@@ -73,6 +70,12 @@
     <ClCompile Include="StepMeshGeometry.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="PcbLiteSchematicDrawingState.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="pcb_lite.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="ComponentLibrary.h">
@@ -106,6 +109,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="FootprintDrawingState.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="PcbLiteSchematicDrawingState.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
