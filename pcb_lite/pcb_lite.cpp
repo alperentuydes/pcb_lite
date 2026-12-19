@@ -7,6 +7,8 @@
 #include "SchematicScene.h"
 #include "PcbLiteSchematicDrawingState.h"
 
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QQuickWidget>
 #include <QButtonGroup>
 #include <QCheckBox>
@@ -43,6 +45,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <qtimer.h>
 #include <QMap>
 #include <QMenu>
 #include <QPainterPath>
@@ -57,6 +60,7 @@
 #include <QTreeWidget>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <cmath>
 
 // =============================================================================
@@ -75,6 +79,24 @@ struct NetConnection
 	QString netName;
 	QList<NetPinRef> pins;
 };
+
+struct FootprintShapeData
+{
+	QString type;        // "rect", "ellipse", "line", "polygon", "path"
+	QRectF rect;
+	QLineF line;
+	QPolygonF polygon;
+	QColor strokeColor = QColor("#ff3b30");
+	qreal strokeWidth = 1.5;
+	Qt::PenStyle strokeStyle = Qt::SolidLine;
+	int layerId = 3;     // Top Silkscreen vb.
+};
+
+
+// FootprintPadData içine eklenecek alanlar:
+// QColor strokeColor = QColor("#ffbd59");
+// qreal strokeWidth = 1.0;
+// Qt::PenStyle strokeStyle = Qt::SolidLine;
 
 static QList<NetConnection> buildSchematicNetlist(
 	const QList<PlacedComponentData>& components,
@@ -190,7 +212,6 @@ static void syncSchematicToFootprintScene(
 	const QList<WireData> wires = schematicScene->wires();
 	const QList<NetConnection> netlist = buildSchematicNetlist(placed, wires);
 
-	// Her (ref, pinNumber) için net adı haritası
 	QMap<QString, QString> pinToNet;
 	for (const NetConnection& net : netlist)
 	{
@@ -200,13 +221,12 @@ static void syncSchematicToFootprintScene(
 		}
 	}
 
-	// Her net için footprint sahnesindeki pad merkezlerini tut
 	QMap<QString, QList<QPointF>> netPadCenters;
 
 	int col = 0;
 	int row = 0;
-	const qreal spacingX = 140.0;
-	const qreal spacingY = 120.0;
+	const qreal spacingX = 160.0;
+	const qreal spacingY = 140.0;
 
 	for (const PlacedComponentData& c : placed)
 	{
@@ -220,6 +240,11 @@ static void syncSchematicToFootprintScene(
 			}
 		}
 
+		const bool isThtComponent =
+			c.componentId.endsWith("-tht") ||
+			c.componentType.contains("THT", Qt::CaseInsensitive) ||
+			(libComp && (libComp->id.endsWith("-tht") || libComp->componentType.contains("THT", Qt::CaseInsensitive)));
+
 		auto* group = new QGraphicsItemGroup();
 		group->setFlag(QGraphicsItem::ItemIsMovable, true);
 		group->setFlag(QGraphicsItem::ItemIsSelectable, true);
@@ -230,7 +255,6 @@ static void syncSchematicToFootprintScene(
 		group->setPos(basePos);
 		footprintScene->addItem(group);
 
-		// Kayıtlı footprint pad'leri varsa onları kullan, yoksa varsayılan 2-pad çiz
 		QList<FootprintPadData> pads;
 		if (libComp && !libComp->footprintPads.isEmpty())
 		{
@@ -239,22 +263,65 @@ static void syncSchematicToFootprintScene(
 		else
 		{
 			FootprintPadData p1;
-			p1.x = -30.0; p1.y = 0.0; p1.width = 16.0; p1.height = 16.0; p1.isRound = false;
+			p1.x = -30.0;
+			p1.y = 0.0;
+			p1.width = isThtComponent ? 22.0 : 16.0;
+			p1.height = isThtComponent ? 22.0 : 16.0;
+			p1.isRound = isThtComponent;
+			p1.shapeType = isThtComponent ? "round" : "rect";
+
 			FootprintPadData p2;
-			p2.x = 30.0; p2.y = 0.0; p2.width = 16.0; p2.height = 16.0; p2.isRound = false;
+			p2.x = 30.0;
+			p2.y = 0.0;
+			p2.width = isThtComponent ? 22.0 : 16.0;
+			p2.height = isThtComponent ? 22.0 : 16.0;
+			p2.isRound = isThtComponent;
+			p2.shapeType = isThtComponent ? "round" : "rect";
+
 			pads.append(p1);
 			pads.append(p2);
 		}
 
-		// İpek ekran çerçevesi
-		auto* silkRect = new QGraphicsRectItem(-42, -20, 84, 40, group);
+		QRectF padBounds(-42, -20, 84, 40);
+		for (const FootprintPadData& pd : pads)
+		{
+			QRectF pr(pd.x - pd.width * 0.5, pd.y - pd.height * 0.5, pd.width, pd.height);
+			padBounds = padBounds.united(pr.adjusted(-8, -8, 8, 8));
+		}
+
+		auto* silkRect = new QGraphicsRectItem(padBounds, group);
 		silkRect->setPen(QPen(QColor("#e3f2ff"), 1.2, Qt::SolidLine));
 
 		int padNum = 1;
 		for (const FootprintPadData& pd : pads)
 		{
+			QPen padPen(
+				pd.strokeColor.isValid() ? pd.strokeColor : QColor("#ffbd59"),
+				pd.strokeWidth > 0.0 ? pd.strokeWidth : 1.0,
+				pd.strokeStyle
+			);
+			QBrush padBrush(QColor("#d9534f"));
+
+			QString shape = pd.shapeType.trimmed().toLower();
+			if (shape.isEmpty())
+				shape = pd.isRound ? "round" : "rect";
+
 			QAbstractGraphicsShapeItem* padItem = nullptr;
-			if (pd.isRound)
+
+			if (shape == "octagon")
+			{
+				const qreal r = qMin(pd.width, pd.height) * 0.5;
+				const qreal cut = r * 0.41421356; // tan(22.5 deg)
+				QPolygonF oct;
+				oct << QPointF(-cut, -r) << QPointF(cut, -r)
+					<< QPointF(r, -cut) << QPointF(r, cut)
+					<< QPointF(cut, r) << QPointF(-cut, r)
+					<< QPointF(-r, cut) << QPointF(-r, -cut);
+				auto* polyItem = new QGraphicsPolygonItem(oct, group);
+				polyItem->setPos(pd.x, pd.y);
+				padItem = polyItem;
+			}
+			else if (shape == "round" || shape == "ellipse")
 			{
 				padItem = new QGraphicsEllipseItem(
 					pd.x - pd.width * 0.5, pd.y - pd.height * 0.5,
@@ -267,9 +334,25 @@ static void syncSchematicToFootprintScene(
 					pd.width, pd.height, group);
 			}
 
-			padItem->setPen(QPen(QColor("#ffbd59"), 1.0));
-			padItem->setBrush(QColor("#d9534f")); // TopCopper rengi
+			padItem->setPen(padPen);
+			padItem->setBrush(padBrush);
 			padItem->setRotation(pd.rotation);
+
+			if (isThtComponent)
+			{
+				const qreal drillDiameter = qMin(pd.width, pd.height) * 0.45;
+				auto* drillHole = new QGraphicsEllipseItem(
+					pd.x - drillDiameter * 0.5,
+					pd.y - drillDiameter * 0.5,
+					drillDiameter,
+					drillDiameter,
+					group
+				);
+				drillHole->setPen(QPen(QColor("#192d3e"), 1.0));
+				drillHole->setBrush(QColor("#0f1720"));
+				drillHole->setRotation(pd.rotation);
+				drillHole->setZValue(2);
+			}
 
 			const QString key = QString("%1:%2").arg(c.reference).arg(padNum);
 			const QString netName = pinToNet.value(key);
@@ -277,6 +360,7 @@ static void syncSchematicToFootprintScene(
 			padItem->setData(0, "Pad");
 			padItem->setData(1, padNum);
 			padItem->setData(2, netName);
+			padItem->setData(3, shape);
 
 			if (!netName.isEmpty())
 			{
@@ -291,7 +375,7 @@ static void syncSchematicToFootprintScene(
 		QFont f("Segoe UI", 8);
 		f.setBold(true);
 		refTxt->setFont(f);
-		refTxt->setPos(-refTxt->boundingRect().width() * 0.5, -36);
+		refTxt->setPos(-refTxt->boundingRect().width() * 0.5, padBounds.top() - 18);
 
 		++col;
 		if (col >= 4)
@@ -301,7 +385,6 @@ static void syncSchematicToFootprintScene(
 		}
 	}
 
-	// Aynı net'teki pad'ler arasına Ratsnest (kesikli kılavuz) çizgisi ekle
 	QPen ratsnestPen(QColor("#ffd166"), 1.0, Qt::DashLine);
 	for (auto it = netPadCenters.constBegin(); it != netPadCenters.constEnd(); ++it)
 	{
@@ -330,7 +413,7 @@ static QList<ComponentLibrary> createBuiltInComponents()
 		list.append(c);
 		};
 
-	// Pasif Elemanlar
+	// Pasif Elemanlar (SMD)
 	addItem("builtin-resistor", "Resistor", "Resistor (Direnç)", "R");
 	addItem("builtin-potentiometer", "Potentiometer", "Potentiometer (Potansiyometre)", "RV");
 	addItem("builtin-capacitor", "Capacitor", "Capacitor (Kondansatör)", "C");
@@ -338,7 +421,13 @@ static QList<ComponentLibrary> createBuiltInComponents()
 	addItem("builtin-fuse", "Fuse", "Fuse (Sigorta)", "F");
 	addItem("builtin-crystal", "Crystal / Oscillator", "Crystal (Kristal)", "Y");
 
-	// Yarı İletkenler
+	// Pasif Elemanlar (THT / Through-Hole)
+	addItem("builtin-resistor-tht", "Resistor (THT)", "Resistor THT (Direnç)", "R");
+	addItem("builtin-capacitor-tht", "Capacitor (THT)", "Capacitor THT (Kondansatör)", "C");
+	addItem("builtin-inductor-tht", "Inductor (THT)", "Inductor THT (Bobin)", "L");
+	addItem("builtin-fuse-tht", "Fuse (THT)", "Fuse THT (Sigorta)", "F");
+
+	// Yarı İletkenler (SMD)
 	addItem("builtin-diode", "Diode", "Diode (Diyot)", "D");
 	addItem("builtin-led", "LED", "LED", "D");
 	addItem("builtin-zener", "Zener Diode", "Zener Diode (Zener Diyot)", "D");
@@ -346,15 +435,21 @@ static QList<ComponentLibrary> createBuiltInComponents()
 	addItem("builtin-bjt-npn", "Transistor (BJT)", "NPN Transistor (BJT)", "Q");
 	addItem("builtin-mosfet-n", "MOSFET", "N-MOSFET", "Q");
 
+	// Yarı İletkenler (THT / Through-Hole)
+	addItem("builtin-diode-tht", "Diode (THT)", "Diode THT (Diyot)", "D");
+	addItem("builtin-led-tht", "LED (THT)", "LED THT", "D");
+	addItem("builtin-bjt-npn-tht", "Transistor (BJT) (THT)", "NPN Transistor THT (BJT)", "Q");
+
 	// Entegreler & Güç
 	addItem("builtin-opamp", "Op-Amp", "Op-Amp", "U");
 	addItem("builtin-mcu", "Microcontroller (MCU)", "MCU / IC", "U");
 	addItem("builtin-vreg", "Voltage Regulator", "Voltage Regulator", "U");
 
-	// Anahtar & Bağlantı
+	// Anahtar & Bağlantı (SMD & THT)
 	addItem("builtin-switch", "Switch", "SPST Switch (Anahtar)", "SW");
 	addItem("builtin-button", "Push Button", "Push Button (Buton)", "SW");
 	addItem("builtin-connector-2p", "Pin Header", "Pin Header 1x2", "J");
+	addItem("builtin-connector-2p-tht", "Pin Header (THT)", "Pin Header 1x2 THT", "J");
 	addItem("builtin-battery", "Battery / Holder", "Battery (Pil)", "BT");
 
 	// Semboller
@@ -362,6 +457,680 @@ static QList<ComponentLibrary> createBuiltInComponents()
 	addItem("builtin-vcc", "Other", "VCC (+5V / +3.3V)", "PWR");
 
 	return list;
+}
+
+static QStringList getComponentTypeList()
+{
+	return {
+		// Pasif Elemanlar
+		"Resistor",
+		"Resistor (THT)",
+		"Potentiometer",
+		"Capacitor",
+		"Capacitor (THT)",
+		"Inductor",
+		"Inductor (THT)",
+		"Transformer",
+		"Crystal / Oscillator",
+		"Fuse",
+		"Fuse (THT)",
+		"Ferrite Bead",
+		"Thermistor (NTC/PTC)",
+		"Varistor (MOV)",
+
+		// Yarı İletkenler & Aktif Elemanlar
+		"Diode",
+		"Diode (THT)",
+		"LED",
+		"LED (THT)",
+		"Zener Diode",
+		"Schottky Diode",
+		"Bridge Rectifier",
+		"Transistor (BJT)",
+		"Transistor (BJT) (THT)",
+		"MOSFET",
+		"IGBT",
+		"Thyristor / Triac",
+		"Optocoupler",
+
+		// Entegreler (IC)
+		"IC (Integrated Circuit)",
+		"Microcontroller (MCU)",
+		"Op-Amp",
+		"Voltage Regulator",
+		"Logic Gate",
+		"Memory / Flash",
+		"ADC / DAC",
+		"Motor Driver",
+
+		// Bağlantı & Elektromekanik
+		"Connector",
+		"Pin Header",
+		"Pin Header (THT)",
+		"Terminal Block",
+		"USB / RJ45 / Audio Jack",
+		"Switch",
+		"Push Button",
+		"Relay",
+		"Buzzer / Speaker",
+		"Battery / Holder",
+		"Test Point",
+		"Mounting Hole",
+
+		// Sensör & Diğer
+		"Sensor",
+		"Display / LCD / OLED",
+		"Antenna",
+		"Other"
+	};
+}
+
+static void populateBuiltInSchematicFallback(SchematicScene* scene, const ComponentLibrary& comp)
+{
+	if (!scene)
+		return;
+
+	scene->clear();
+
+	QPen bodyPen(QColor("#e3f2ff"), 2.2);
+	QPen pinPen(QColor("#ffbd59"), 1.2);
+	QBrush pinBrush(QColor("#ffbd59"));
+
+	int pinCounter = 1;
+	auto addPin = [&](qreal x, qreal y) {
+		const qreal r = 3.5;
+		auto* p = scene->addRect(x - r, y - r, r * 2, r * 2, pinPen, pinBrush);
+		p->setData(0, "Pin");
+		p->setData(1, pinCounter++);
+		p->setZValue(5);
+		};
+
+	if (comp.id == "builtin-gnd" || comp.referencePrefix == "GND")
+	{
+		scene->addLine(0, -20, 0, 0, bodyPen);
+		scene->addLine(-18, 0, 18, 0, bodyPen);
+		scene->addLine(-12, 7, 12, 7, bodyPen);
+		scene->addLine(-6, 14, 6, 14, bodyPen);
+		addPin(0, -20);
+	}
+	else if (comp.id == "builtin-vcc" || comp.referencePrefix == "PWR")
+	{
+		scene->addLine(0, 20, 0, -10, bodyPen);
+		scene->addLine(-14, -10, 14, -10, bodyPen);
+		addPin(0, 20);
+	}
+	else if (comp.componentType == "Potentiometer")
+	{
+		scene->addRect(-30, -12, 60, 24, bodyPen);
+		scene->addLine(-50, 0, -30, 0, bodyPen);
+		scene->addLine(30, 0, 50, 0, bodyPen);
+		scene->addLine(0, -30, 0, -12, bodyPen);
+		scene->addLine(-5, -18, 0, -12, bodyPen);
+		scene->addLine(5, -18, 0, -12, bodyPen);
+		addPin(-50, 0);
+		addPin(50, 0);
+		addPin(0, -30);
+	}
+	else if (comp.componentType.startsWith("Resistor"))
+	{
+		scene->addRect(-30, -12, 60, 24, bodyPen);
+		scene->addLine(-50, 0, -30, 0, bodyPen);
+		scene->addLine(30, 0, 50, 0, bodyPen);
+		addPin(-50, 0);
+		addPin(50, 0);
+	}
+	else if (comp.componentType.startsWith("Capacitor"))
+	{
+		scene->addLine(-50, 0, -8, 0, bodyPen);
+		scene->addLine(-8, -20, -8, 20, bodyPen);
+		scene->addLine(8, -20, 8, 20, bodyPen);
+		scene->addLine(8, 0, 50, 0, bodyPen);
+		addPin(-50, 0);
+		addPin(50, 0);
+	}
+	else if (comp.componentType.startsWith("Inductor"))
+	{
+		QPainterPath path;
+		path.moveTo(-50, 0);
+		path.lineTo(-32, 0);
+		for (int i = 0; i < 4; ++i)
+			path.arcTo(-32 + i * 16, -10, 16, 20, 180, -180);
+		path.lineTo(50, 0);
+		scene->addPath(path, bodyPen);
+		addPin(-50, 0);
+		addPin(50, 0);
+	}
+	else if (comp.componentType.startsWith("Fuse"))
+	{
+		scene->addRect(-28, -10, 56, 20, bodyPen);
+		scene->addLine(-50, 0, 50, 0, bodyPen);
+		addPin(-50, 0);
+		addPin(50, 0);
+	}
+	else if (comp.componentType == "Crystal / Oscillator")
+	{
+		scene->addLine(-40, 0, -12, 0, bodyPen);
+		scene->addLine(-12, -18, -12, 18, bodyPen);
+		scene->addRect(-6, -20, 12, 40, bodyPen);
+		scene->addLine(12, -18, 12, 18, bodyPen);
+		scene->addLine(12, 0, 40, 0, bodyPen);
+		addPin(-40, 0);
+		addPin(40, 0);
+	}
+	else if (comp.componentType.contains("Diode") || comp.componentType.startsWith("LED"))
+	{
+		QPolygonF tri;
+		tri << QPointF(-14, -14) << QPointF(-14, 14) << QPointF(14, 0);
+		scene->addPolygon(tri, bodyPen);
+		scene->addLine(14, -14, 14, 14, bodyPen);
+		scene->addLine(-40, 0, -14, 0, bodyPen);
+		scene->addLine(14, 0, 40, 0, bodyPen);
+		addPin(-40, 0);
+		addPin(40, 0);
+
+		if (comp.componentType == "Zener Diode")
+		{
+			scene->addLine(14, -14, 20, -18, bodyPen);
+			scene->addLine(14, 14, 8, 18, bodyPen);
+		}
+		else if (comp.componentType == "Schottky Diode")
+		{
+			scene->addLine(14, -14, 20, -14, bodyPen);
+			scene->addLine(20, -14, 20, -8, bodyPen);
+			scene->addLine(14, 14, 8, 14, bodyPen);
+			scene->addLine(8, 14, 8, 8, bodyPen);
+		}
+		else if (comp.componentType.startsWith("LED"))
+		{
+			scene->addLine(4, -20, 16, -32, bodyPen);
+			scene->addLine(16, -32, 10, -32, bodyPen);
+			scene->addLine(16, -32, 16, -26, bodyPen);
+			scene->addLine(14, -14, 26, -26, bodyPen);
+			scene->addLine(26, -26, 20, -26, bodyPen);
+			scene->addLine(26, -26, 26, -20, bodyPen);
+		}
+	}
+	else if (comp.componentType.startsWith("Transistor (BJT)"))
+	{
+		scene->addEllipse(-24, -24, 48, 48, bodyPen);
+		scene->addLine(-40, 0, -10, 0, bodyPen);
+		scene->addLine(-10, -16, -10, 16, bodyPen);
+		scene->addLine(-10, -8, 10, -20, bodyPen);
+		scene->addLine(10, -20, 10, -40, bodyPen);
+		scene->addLine(-10, 8, 10, 20, bodyPen);
+		scene->addLine(10, 20, 10, 40, bodyPen);
+		addPin(-40, 0);
+		addPin(10, -40);
+		addPin(10, 40);
+	}
+	else if (comp.componentType == "MOSFET")
+	{
+		scene->addLine(-40, 10, -14, 10, bodyPen);
+		scene->addLine(-14, -18, -14, 18, bodyPen);
+		scene->addLine(-7, -18, -7, 18, bodyPen);
+		scene->addLine(-7, -14, 10, -14, bodyPen);
+		scene->addLine(10, -14, 10, -40, bodyPen);
+		scene->addLine(-7, 14, 10, 14, bodyPen);
+		scene->addLine(10, 14, 10, 40, bodyPen);
+		scene->addLine(-7, 0, 10, 0, bodyPen);
+		scene->addLine(10, 0, 10, 14, bodyPen);
+		addPin(-40, 10);
+		addPin(10, -40);
+		addPin(10, 40);
+	}
+	else if (comp.componentType == "Op-Amp")
+	{
+		QPolygonF tri;
+		tri << QPointF(-30, -30) << QPointF(-30, 30) << QPointF(30, 0);
+		scene->addPolygon(tri, bodyPen);
+		scene->addLine(-50, -20, -30, -20, bodyPen);
+		scene->addLine(-50, 20, -30, 20, bodyPen);
+		scene->addLine(30, 0, 50, 0, bodyPen);
+		addPin(-50, -20);
+		addPin(-50, 20);
+		addPin(50, 0);
+	}
+	else if (comp.componentType == "Switch")
+	{
+		scene->addLine(-40, 0, -14, 0, bodyPen);
+		scene->addEllipse(-16, -3, 6, 6, bodyPen);
+		scene->addLine(-10, -2, 14, -18, bodyPen);
+		scene->addEllipse(10, -3, 6, 6, bodyPen);
+		scene->addLine(16, 0, 40, 0, bodyPen);
+		addPin(-40, 0);
+		addPin(40, 0);
+	}
+	else if (comp.componentType == "Push Button")
+	{
+		scene->addLine(-40, 0, -16, 0, bodyPen);
+		scene->addLine(16, 0, 40, 0, bodyPen);
+		scene->addLine(-16, -12, 16, -12, bodyPen);
+		scene->addLine(0, -12, 0, -26, bodyPen);
+		scene->addLine(-8, -26, 8, -26, bodyPen);
+		addPin(-40, 0);
+		addPin(40, 0);
+	}
+	else if (comp.componentType == "Battery / Holder")
+	{
+		scene->addLine(-40, 0, -8, 0, bodyPen);
+		scene->addLine(-8, -22, -8, 22, bodyPen);
+		scene->addLine(8, -12, 8, 12, bodyPen);
+		scene->addLine(8, 0, 40, 0, bodyPen);
+		addPin(-40, 0);
+		addPin(40, 0);
+	}
+	else if (comp.componentType.startsWith("Pin Header"))
+	{
+		scene->addRect(-20, -24, 40, 48, bodyPen);
+		scene->addLine(-40, -10, -20, -10, bodyPen);
+		scene->addLine(-40, 10, -20, 10, bodyPen);
+		addPin(-40, -10);
+		addPin(-40, 10);
+	}
+	else
+	{
+		scene->addRect(-30, -24, 60, 48, bodyPen);
+		scene->addLine(-50, 0, -30, 0, bodyPen);
+		scene->addLine(30, 0, 50, 0, bodyPen);
+		addPin(-50, 0);
+		addPin(50, 0);
+	}
+}
+
+static void populateSchematicSceneFromJson(SchematicScene* scene, const QJsonArray& symbolData)
+{
+	if (!scene)
+		return;
+
+	scene->clear();
+
+	for (const QJsonValue& val : symbolData)
+	{
+		if (!val.isObject())
+			continue;
+
+		QJsonObject obj = val.toObject();
+		QString type = obj["type"].toString();
+		QPointF pos(obj["posX"].toDouble(), obj["posY"].toDouble());
+		QColor penColor(obj["color"].toString("#e3f2ff"));
+		qreal penWidth = obj["width"].toDouble(2.0);
+		if (penWidth <= 0.0)
+			penWidth = 2.0;
+		QPen pen(penColor, penWidth);
+
+		if (type == "pin")
+		{
+			const qreal r = 3.5;
+			QColor pinColor(obj["color"].toString("#ffbd59"));
+			auto* item = scene->addRect(-r, -r, r * 2, r * 2, QPen(pinColor, 1.2), QBrush(pinColor));
+			item->setData(0, "Pin");
+			item->setData(1, obj["pinNumber"].toInt(1));
+			item->setZValue(5);
+			item->setPos(pos);
+		}
+		else if (type == "line")
+		{
+			auto* item = scene->addLine(obj["x1"].toDouble(), obj["y1"].toDouble(), obj["x2"].toDouble(), obj["y2"].toDouble(), pen);
+			item->setPos(pos);
+		}
+		else if (type == "rect")
+		{
+			auto* item = scene->addRect(obj["x"].toDouble(), obj["y"].toDouble(), obj["w"].toDouble(), obj["h"].toDouble(), pen);
+			if (obj["isPin"].toBool())
+			{
+				item->setData(0, "Pin");
+				item->setData(1, obj["pinNumber"].toInt(1));
+				item->setZValue(5);
+			}
+			item->setPos(pos);
+		}
+		else if (type == "ellipse")
+		{
+			auto* item = scene->addEllipse(obj["x"].toDouble(), obj["y"].toDouble(), obj["w"].toDouble(), obj["h"].toDouble(), pen);
+			item->setPos(pos);
+		}
+		else if (type == "polygon")
+		{
+			QPolygonF poly;
+			for (const QJsonValue& pv : obj["points"].toArray())
+			{
+				QJsonObject po = pv.toObject();
+				poly << QPointF(po["x"].toDouble(), po["y"].toDouble());
+			}
+			auto* item = scene->addPolygon(poly, pen);
+			item->setPos(pos);
+		}
+		else if (type == "path")
+		{
+			QPainterPath path;
+			QJsonArray elems = obj["elements"].toArray();
+			int i = 0;
+			while (i < elems.size())
+			{
+				QJsonObject eo = elems[i].toObject();
+				int t = eo["t"].toInt();
+				qreal x = eo["x"].toDouble();
+				qreal y = eo["y"].toDouble();
+				if (t == QPainterPath::MoveToElement)
+				{
+					path.moveTo(x, y);
+					++i;
+				}
+				else if (t == QPainterPath::LineToElement)
+				{
+					path.lineTo(x, y);
+					++i;
+				}
+				else if (t == QPainterPath::CurveToElement && i + 2 < elems.size())
+				{
+					QJsonObject c1 = elems[i + 1].toObject();
+					QJsonObject c2 = elems[i + 2].toObject();
+					path.cubicTo(x, y, c1["x"].toDouble(), c1["y"].toDouble(), c2["x"].toDouble(), c2["y"].toDouble());
+					i += 3;
+				}
+				else
+				{
+					++i;
+				}
+			}
+			auto* item = scene->addPath(path, pen);
+			item->setPos(pos);
+		}
+		else if (type == "text")
+		{
+			auto* item = scene->addSimpleText(obj["text"].toString());
+			item->setBrush(penColor);
+			QFont f = item->font();
+			f.setPointSize(obj["fontSize"].toInt(8));
+			item->setFont(f);
+			item->setPos(pos);
+		}
+	}
+}
+
+static void openPadPropertiesDialog(QWidget* parent, FootprintPadData& pad, QAbstractGraphicsShapeItem* padItem)
+{
+	QDialog dlg(parent);
+	dlg.setWindowTitle("Pad Properties");
+	QFormLayout* form = new QFormLayout(&dlg);
+
+	QSpinBox* widthSpin = new QSpinBox(&dlg);
+	widthSpin->setRange(4, 200);
+	widthSpin->setValue(qRound(pad.width));
+
+	QSpinBox* heightSpin = new QSpinBox(&dlg);
+	heightSpin->setRange(4, 200);
+	heightSpin->setValue(qRound(pad.height));
+
+	QDoubleSpinBox* strokeWidthSpin = new QDoubleSpinBox(&dlg);
+	strokeWidthSpin->setRange(0.0, 12.0);
+	strokeWidthSpin->setSingleStep(0.5);
+	strokeWidthSpin->setValue(pad.strokeWidth);
+
+	QComboBox* styleCombo = new QComboBox(&dlg);
+	styleCombo->addItem("Solid", static_cast<int>(Qt::SolidLine));
+	styleCombo->addItem("Dash", static_cast<int>(Qt::DashLine));
+	styleCombo->addItem("Dot", static_cast<int>(Qt::DotLine));
+	styleCombo->addItem("DashDot", static_cast<int>(Qt::DashDotLine));
+	int styleIdx = styleCombo->findData(static_cast<int>(pad.strokeStyle));
+	if (styleIdx >= 0) styleCombo->setCurrentIndex(styleIdx);
+
+	QColor chosenColor = pad.strokeColor.isValid() ? pad.strokeColor : QColor("#ffbd59");
+	QPushButton* colorBtn = new QPushButton(chosenColor.name().toUpper(), &dlg);
+	QObject::connect(colorBtn, &QPushButton::clicked, &dlg, [&]() {
+		QColor c = QColorDialog::getColor(chosenColor, &dlg, "Pad Stroke Color");
+		if (c.isValid()) {
+			chosenColor = c;
+			colorBtn->setText(c.name().toUpper());
+		}
+		});
+
+	form->addRow("Width:", widthSpin);
+	form->addRow("Height:", heightSpin);
+	form->addRow("Stroke Width:", strokeWidthSpin);
+	form->addRow("Stroke Style:", styleCombo);
+	form->addRow("Stroke Color:", colorBtn);
+
+	QDialogButtonBox* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+	form->addRow(btns);
+	QObject::connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+	QObject::connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+	if (dlg.exec() == QDialog::Accepted)
+	{
+		pad.width = widthSpin->value();
+		pad.height = heightSpin->value();
+		pad.strokeWidth = strokeWidthSpin->value();
+		pad.strokeStyle = static_cast<Qt::PenStyle>(styleCombo->currentData().toInt());
+		pad.strokeColor = chosenColor;
+
+		if (padItem)
+		{
+			QPen pen(pad.strokeColor, pad.strokeWidth, pad.strokeStyle);
+			padItem->setPen(pen);
+			if (auto* rectPad = dynamic_cast<QGraphicsRectItem*>(padItem))
+			{
+				QPointF c = rectPad->rect().center();
+				rectPad->setRect(c.x() - pad.width * 0.5, c.y() - pad.height * 0.5, pad.width, pad.height);
+			}
+			else if (auto* ellPad = dynamic_cast<QGraphicsEllipseItem*>(padItem))
+			{
+				QPointF c = ellPad->rect().center();
+				ellPad->setRect(c.x() - pad.width * 0.5, c.y() - pad.height * 0.5, pad.width, pad.height);
+			}
+		}
+	}
+}
+
+static void populateFootprintSceneFromPads(FootprintScene* scene, const QList<FootprintPadData>& pads)
+{
+	if (!scene)
+		return;
+
+	scene->clear();
+
+	int padNum = 1;
+	for (const FootprintPadData& pd : pads)
+	{
+		QPen padPen(
+			pd.strokeColor.isValid() ? pd.strokeColor : QColor("#ffbd59"),
+			pd.strokeWidth > 0.0 ? pd.strokeWidth : 1.0,
+			pd.strokeStyle
+		);
+		QBrush padBrush(QColor("#d9534f"));
+
+		QAbstractGraphicsShapeItem* padItem = nullptr;
+
+		// Genişlik/yükseklik oranı ve bayraklara göre sekizgen/yuvarlak/dikdörtgen seçimi
+		//const bool isSquareLike = qAbs(pd.width - pd.height) < 0.5;
+		const QString shape = pd.shapeType.trimmed().toLower();
+		if (shape == "octagon")
+		{
+			const qreal r = qMin(pd.width, pd.height) * 0.5;
+			const qreal cut = r * 0.41421356;
+			QPolygonF oct;
+			oct << QPointF(-cut, -r) << QPointF(cut, -r)
+				<< QPointF(r, -cut) << QPointF(r, cut)
+				<< QPointF(cut, r) << QPointF(-cut, r)
+				<< QPointF(-r, cut) << QPointF(-r, -cut);
+			auto* polyItem = scene->addPolygon(oct, padPen, padBrush);
+			polyItem->setPos(pd.x, pd.y);
+			padItem = polyItem;
+		}
+		else if (shape == "round" || shape == "ellipse" || (shape.isEmpty() && pd.isRound))
+		{
+			padItem = scene->addEllipse(
+				pd.x - pd.width * 0.5, pd.y - pd.height * 0.5,
+				pd.width, pd.height, padPen, padBrush);
+		}
+		else
+		{
+			padItem = scene->addRect(
+				pd.x - pd.width * 0.5, pd.y - pd.height * 0.5,
+				pd.width, pd.height, padPen, padBrush);
+		}
+
+		if (padItem)
+		{
+			padItem->setRotation(pd.rotation);
+			padItem->setFlag(QGraphicsItem::ItemIsMovable, true);
+			padItem->setFlag(QGraphicsItem::ItemIsSelectable, true);
+			padItem->setData(0, "Pad");
+			padItem->setData(1, pd.isRound);
+			padItem->setData(2, padNum++);
+		}
+	}
+}
+
+static void populateFootprintSceneFromComponent(FootprintScene* scene, const ComponentLibrary& comp)
+{
+	if (!scene)
+		return;
+
+	const QString idLower = comp.id.trimmed().toLower();
+	const QString prefixUpper = comp.referencePrefix.trimmed().toUpper();
+	const QString type = comp.componentType.trimmed();
+	const bool isBuiltIn = idLower.startsWith("builtin-");
+	const bool isTht = idLower.endsWith("-tht") || type.contains("THT", Qt::CaseInsensitive);
+
+	if (!comp.footprintPads.isEmpty())
+	{
+		populateFootprintSceneFromPads(scene, comp.footprintPads);
+		return;
+	}
+
+	// Kullanıcı bileşeninde footprintPads boşsa bile sahneyi tamamen öldürme;
+	// en azından varsayılan 2-pad yerleşimi göster ki düzenlenebilir olsun.
+	QList<FootprintPadData> pads;
+	QRectF silkBounds(-42, -20, 84, 40);
+
+	const qreal padSize = isTht ? 22.0 : 16.0;
+	const bool roundPad = isTht;
+
+	if (!isBuiltIn)
+	{
+		pads << FootprintPadData{ -30.0, 0.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		pads << FootprintPadData{ 30.0, 0.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		silkBounds = QRectF(-46, -22, 92, 44);
+		populateFootprintSceneFromPads(scene, pads);
+		auto* silk = scene->addRect(silkBounds, QPen(QColor("#e3f2ff"), 1.2));
+		silk->setFlag(QGraphicsItem::ItemIsSelectable, true);
+		return;
+	}
+
+	if (idLower == "builtin-gnd" || prefixUpper == "GND" || idLower == "builtin-vcc" || prefixUpper == "PWR")
+	{
+		pads << FootprintPadData{ 0.0, 0.0, 14.0, 14.0, 0.0, true, "round" };
+		silkBounds = QRectF(-24, -24, 48, 48);
+	}
+	else if (type == "Potentiometer" || prefixUpper == "RV")
+	{
+		pads << FootprintPadData{ -34.0,  14.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		pads << FootprintPadData{ 34.0,  14.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		pads << FootprintPadData{ 0.0, -18.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		silkBounds = QRectF(-52, -34, 104, 66);
+	}
+	else if (type.startsWith("Transistor (BJT)") || type == "MOSFET" || type == "Voltage Regulator")
+	{
+		pads << FootprintPadData{ -28.0,  14.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		pads << FootprintPadData{ 0.0, -16.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		pads << FootprintPadData{ 28.0,  14.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		silkBounds = QRectF(-46, -34, 92, 66);
+	}
+	else if (type.startsWith("Pin Header") || type == "Connector" || prefixUpper == "J")
+	{
+		const qreal thtSize = 22.0;
+		pads << FootprintPadData{ -24.0, -24.0, thtSize, thtSize, 0.0, true, "round" };
+		pads << FootprintPadData{ -24.0,   0.0, thtSize, thtSize, 0.0, true, "round" };
+		pads << FootprintPadData{ -24.0,  24.0, thtSize, thtSize, 0.0, true, "round" };
+		pads << FootprintPadData{ 24.0, -24.0, thtSize, thtSize, 0.0, true, "round" };
+		pads << FootprintPadData{ 24.0,   0.0, thtSize, thtSize, 0.0, true, "round" };
+		pads << FootprintPadData{ 24.0,  24.0, thtSize, thtSize, 0.0, true, "round" };
+		silkBounds = QRectF(-44, -42, 88, 84);
+	}
+	else if (type == "Microcontroller (MCU)" || type == "IC (Integrated Circuit)" || type == "Op-Amp")
+	{
+		const qreal pitchY = 22.0;
+		for (int i = 0; i < 4; ++i)
+		{
+			qreal y = (i - 1.5) * pitchY;
+			pads << FootprintPadData{ -40.0, y, 14.0, 18.0, 0.0, false, "rect" };
+			pads << FootprintPadData{ 40.0, y, 14.0, 18.0, 0.0, false, "rect" };
+		}
+		silkBounds = QRectF(-30, -52, 60, 104);
+	}
+	else if (type == "Push Button" || type == "Switch")
+	{
+		pads << FootprintPadData{ -32.0, -24.0, 20.0, 20.0, 0.0, true, "round" };
+		pads << FootprintPadData{ 32.0, -24.0, 20.0, 20.0, 0.0, true, "round" };
+		pads << FootprintPadData{ -32.0,  24.0, 20.0, 20.0, 0.0, true, "round" };
+		pads << FootprintPadData{ 32.0,  24.0, 20.0, 20.0, 0.0, true, "round" };
+		silkBounds = QRectF(-48, -40, 96, 80);
+	}
+	else if (type == "Crystal / Oscillator" || prefixUpper == "Y")
+	{
+		pads << FootprintPadData{ -30.0, 0.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		pads << FootprintPadData{ 30.0, 0.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		silkBounds = QRectF(-48, -26, 96, 52);
+	}
+	else
+	{
+		pads << FootprintPadData{ -30.0, 0.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		pads << FootprintPadData{ 30.0, 0.0, padSize, padSize, 0.0, roundPad, roundPad ? "round" : "rect" };
+		silkBounds = QRectF(-46, -22, 92, 44);
+	}
+
+	populateFootprintSceneFromPads(scene, pads);
+
+	if (isTht)
+	{
+		for (const FootprintPadData& pd : pads)
+		{
+			if (!pd.isRound)
+				continue;
+			const qreal drill = qMin(pd.width, pd.height) * 0.45;
+			auto* hole = scene->addEllipse(
+				pd.x - drill * 0.5, pd.y - drill * 0.5, drill, drill,
+				QPen(QColor("#192d3e"), 1.0), QBrush(QColor("#0f1720"))
+			);
+			hole->setZValue(2);
+		}
+	}
+
+	auto* silk = scene->addRect(silkBounds, QPen(QColor("#e3f2ff"), 1.2));
+	silk->setFlag(QGraphicsItem::ItemIsSelectable, true);
+}
+
+static void syncModelsTo3DViewport(QQuickWidget* threeDViewport, const QList<Model3DItemData>& models)
+{
+	if (!threeDViewport)
+		return;
+
+	QQuickItem* rootObj = threeDViewport->rootObject();
+	if (!rootObj)
+		return;
+
+	QVariantList modelList;
+	for (const Model3DItemData& m : models)
+	{
+		QVariantMap map;
+		map["type"] = m.type;
+		map["posX"] = m.position.x();
+		map["posY"] = m.position.y();
+		map["posZ"] = m.position.z();
+		map["scaleX"] = m.scale.x();
+		map["scaleY"] = m.scale.y();
+		map["scaleZ"] = m.scale.z();
+		map["rotX"] = m.rotation.x();
+		map["rotY"] = m.rotation.y();
+		map["rotZ"] = m.rotation.z();
+		map["color"] = m.color;
+		map["stepFilePath"] = m.stepFilePath;
+		modelList.append(map);
+	}
+
+	QMetaObject::invokeMethod(rootObj, "clearModels");
+	QMetaObject::invokeMethod(rootObj, "loadModels", Q_ARG(QVariant, modelList));
 }
 
 pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
@@ -385,76 +1154,20 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 	QAction* actionNewFile = fileMenu->addAction("New Project");
 	QAction* createLibraryAction = componentsMenu->addAction("Create Library");
 
-	connect(
-		createLibraryAction,
-		&QAction::triggered,
-		this,
-		[this]()
+	auto openLibraryEditorDialog = [this](int initialEditIndex)
 		{
+			const bool isEditMode = (initialEditIndex >= 0 && initialEditIndex < m_savedComponents.size());
 			QList<ComponentLibrary> workingComponents = m_savedComponents;
 
 			QDialog dialog(this);
-			dialog.setWindowTitle("Create Library");
+			dialog.setWindowTitle(isEditMode ? "Edit Component" : "Create Library");
 			dialog.setMinimumSize(800, 600);
 
 			QFormLayout* formLayout = new QFormLayout();
 			formLayout->setVerticalSpacing(10);
 
 			QComboBox* componentTypeComboBox = new QComboBox();
-			componentTypeComboBox->addItems({
-				// Pasif Elemanlar
-				"Resistor",
-				"Potentiometer",
-				"Capacitor",
-				"Inductor",
-				"Transformer",
-				"Crystal / Oscillator",
-				"Fuse",
-				"Ferrite Bead",
-				"Thermistor (NTC/PTC)",
-				"Varistor (MOV)",
-
-				// Yarı İletkenler & Aktif Elemanlar
-				"Diode",
-				"LED",
-				"Zener Diode",
-				"Schottky Diode",
-				"Bridge Rectifier",
-				"Transistor (BJT)",
-				"MOSFET",
-				"IGBT",
-				"Thyristor / Triac",
-				"Optocoupler",
-
-				// Entegreler (IC)
-				"IC (Integrated Circuit)",
-				"Microcontroller (MCU)",
-				"Op-Amp",
-				"Voltage Regulator",
-				"Logic Gate",
-				"Memory / Flash",
-				"ADC / DAC",
-				"Motor Driver",
-
-				// Bağlantı & Elektromekanik
-				"Connector",
-				"Pin Header",
-				"Terminal Block",
-				"USB / RJ45 / Audio Jack",
-				"Switch",
-				"Push Button",
-				"Relay",
-				"Buzzer / Speaker",
-				"Battery / Holder",
-				"Test Point",
-				"Mounting Hole",
-
-				// Sensör & Diğer
-				"Sensor",
-				"Display / LCD / OLED",
-				"Antenna",
-				"Other"
-				});
+			componentTypeComboBox->addItems(getComponentTypeList());
 
 			QLineEdit* componentNameLineEdit = new QLineEdit();
 			QLineEdit* componentReferencePrefixLineEdit = new QLineEdit();
@@ -465,11 +1178,21 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 
 			QLabel* errorMessage = new QLabel();
 
+			/*QPushButton* clearButton = new QPushButton("Clear");
+			clearButton->setFixedSize(100, 20);
+
+			QPushButton* addButton = new QPushButton("Add");
+			addButton->setFixedSize(100, 20);*/
+
 			QPushButton* clearButton = new QPushButton("Clear");
 			clearButton->setFixedSize(100, 20);
 
 			QPushButton* addButton = new QPushButton("Add");
 			addButton->setFixedSize(100, 20);
+
+			// Edit Component modunda yeni bileşen eklemeyi ve temizlemeyi kilitle
+			addButton->setEnabled(!isEditMode);
+			clearButton->setEnabled(!isEditMode);
 
 			QHBoxLayout* buttonHorizontalLayout = new QHBoxLayout();
 			buttonHorizontalLayout->setSpacing(10);
@@ -624,6 +1347,72 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 
 			footprintTab->setLayout(footprintLayout);
 
+			footprintView->setContextMenuPolicy(Qt::CustomContextMenu);
+			connect(
+				footprintView,
+				&QWidget::customContextMenuRequested,
+				&dialog,
+				[footprintView, footprintScene, &dialog](const QPoint& pos) {
+					QPointF scenePos = footprintView->mapToScene(pos);
+					const QList<QGraphicsItem*> itemsAtPos = footprintScene->items(scenePos, Qt::IntersectsItemShape, Qt::DescendingOrder);
+
+					QAbstractGraphicsShapeItem* padShape = nullptr;
+					for (QGraphicsItem* it : itemsAtPos)
+					{
+						if (!it)
+							continue;
+						if (it->data(0).toString() == "Pad")
+						{
+							padShape = dynamic_cast<QAbstractGraphicsShapeItem*>(it);
+							break;
+						}
+					}
+
+					QMenu menu(&dialog);
+					if (padShape)
+					{
+						QAction* padPropsAction = menu.addAction("Pad Properties...");
+						menu.addSeparator();
+						QAction* removeAction = menu.addAction("Remove");
+						QAction* changeLayerAction = menu.addAction("Change Item Layer");
+
+						QAction* chosen = menu.exec(footprintView->viewport()->mapToGlobal(pos));
+						if (chosen == padPropsAction)
+						{
+							QRectF localRect = padShape->boundingRect();
+							if (auto* r = dynamic_cast<QGraphicsRectItem*>(padShape))
+								localRect = r->rect();
+							else if (auto* e = dynamic_cast<QGraphicsEllipseItem*>(padShape))
+								localRect = e->rect();
+
+							QPointF centerScene = padShape->mapToScene(localRect.center());
+							FootprintPadData padData;
+							padData.x = centerScene.x();
+							padData.y = centerScene.y();
+							padData.width = localRect.width();
+							padData.height = localRect.height();
+							padData.rotation = padShape->rotation();
+							padData.isRound = padShape->data(1).toBool();
+							padData.strokeColor = padShape->pen().color();
+							padData.strokeWidth = padShape->pen().widthF();
+							padData.strokeStyle = padShape->pen().style();
+
+							openPadPropertiesDialog(&dialog, padData, padShape);
+							padShape->setData(1, padData.isRound);
+						}
+						else if (chosen == removeAction)
+						{
+							footprintScene->removeItem(padShape);
+							delete padShape;
+						}
+						else if (chosen == changeLayerAction)
+						{
+							// Mevcut katman değiştirme akışın varsa buraya bağla
+						}
+					}
+				}
+			);
+
 			// -------------------------------------------------------------------------
 			// 2.3. 3D SEKME KURULUMU
 			// -------------------------------------------------------------------------
@@ -707,7 +1496,7 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 				addButton,
 				&QPushButton::clicked,
 				&dialog,
-				[componentNameLineEdit, componentReferencePrefixLineEdit, componentTypeComboBox, errorMessage, componentLibraryListWidget, &workingComponents]() {
+				[componentNameLineEdit, componentReferencePrefixLineEdit, componentTypeComboBox, errorMessage, componentLibraryListWidget, &workingComponents, footprintScene]() {
 					QString name = componentNameLineEdit->text().trimmed();
 					QString prefix = componentReferencePrefixLineEdit->text().trimmed();
 					QString type = componentTypeComboBox->currentText();
@@ -725,21 +1514,13 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 						componentLibrary.referencePrefix = prefix;
 						componentLibrary.componentType = type;
 						componentLibrary.symbol = nullptr;
+						// footprintPads ve footprintShapes boş kalsın; kullanıcı kendisi çizecek.
 
 						workingComponents.append(componentLibrary);
 						componentLibraryListWidget->addItem(componentLibrary.name);
 						componentLibraryListWidget->setCurrentRow(componentLibraryListWidget->count() - 1);
 						errorMessage->setText("");
 					}
-				}
-			);
-
-			connect(
-				componentLibraryListWidget,
-				&QListWidget::itemSelectionChanged,
-				&dialog,
-				[componentLibraryListWidget, drawingTabWidget]() {
-					drawingTabWidget->setEnabled(componentLibraryListWidget->currentItem() != nullptr);
 				}
 			);
 
@@ -884,8 +1665,22 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 				drawingTabWidget,
 				&QTabWidget::currentChanged,
 				&dialog,
-				[drawingTabWidget, threeDTab, footprintScene, threeDViewport]() {
-					if (drawingTabWidget->currentWidget() != threeDTab)
+				[drawingTabWidget, footprintTab, threeDTab, footprintScene, footprintView, threeDViewport]() {
+					QWidget* current = drawingTabWidget->currentWidget();
+
+					if (current == footprintTab)
+					{
+						footprintScene->update();
+						footprintView->resetTransform();
+						const QRectF fpBounds = footprintScene->itemsBoundingRect();
+						if (!fpBounds.isEmpty())
+							footprintView->fitInView(fpBounds.adjusted(-30, -30, 30, 30), Qt::KeepAspectRatio);
+						else
+							footprintView->centerOn(0, 0);
+						return;
+					}
+
+					if (current != threeDTab)
 						return;
 
 					QVariantList padsList;
@@ -935,6 +1730,16 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 
 				ComponentLibrary& comp = workingComponents[index];
 
+				QString typedName = componentNameLineEdit->text().trimmed();
+				QString typedPrefix = componentReferencePrefixLineEdit->text().trimmed();
+				QString typedType = componentTypeComboBox->currentText().trimmed();
+				if (!typedName.isEmpty())
+					comp.name = typedName;
+				if (!typedPrefix.isEmpty())
+					comp.referencePrefix = typedPrefix;
+				if (!typedType.isEmpty())
+					comp.componentType = typedType;
+
 				m_schematicSymbols[comp.id] = serializeSchematicScene(schematicScene);
 
 				comp.footprintPads.clear();
@@ -963,6 +1768,23 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 					padData.isRound = item->data(1).isValid()
 						? item->data(1).toBool()
 						: (qAbs(rect.width() - rect.height()) < 0.01);
+
+					const QString taggedShape = item->data(3).toString().trimmed().toLower();
+					if (!taggedShape.isEmpty())
+						padData.shapeType = taggedShape;
+					else if (dynamic_cast<QGraphicsPolygonItem*>(item))
+						padData.shapeType = "octagon";
+					else if (dynamic_cast<QGraphicsEllipseItem*>(item))
+						padData.shapeType = "round";
+					else
+						padData.shapeType = "rect";
+
+					if (shapeItem)
+					{
+						padData.strokeColor = shapeItem->pen().color();
+						padData.strokeWidth = shapeItem->pen().widthF();
+						padData.strokeStyle = shapeItem->pen().style();
+					}
 
 					comp.footprintPads.append(padData);
 				}
@@ -1003,7 +1825,247 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 						comp.models3D.append(mData);
 					}
 				}
+
+				if (auto* listItem = componentLibraryListWidget->item(index))
+					listItem->setText(comp.name);
 				};
+
+			auto resolveEffectiveType = [](const ComponentLibrary& c) -> QString {
+				const QString id = c.id.trimmed().toLower();
+				const QString prefix = c.referencePrefix.trimmed().toUpper();
+
+				if (id == "builtin-switch" || id.contains("switch")) return "Switch";
+				if (id == "builtin-button" || id.contains("button")) return "Push Button";
+				if (id == "builtin-potentiometer" || id.contains("potentiometer") || prefix == "RV") return "Potentiometer";
+				if (id == "builtin-resistor-tht" || id.contains("resistor-tht")) return "Resistor (THT)";
+				if (id == "builtin-resistor" || id.contains("resistor")) return "Resistor";
+				if (id == "builtin-capacitor-tht" || id.contains("capacitor-tht")) return "Capacitor (THT)";
+				if (id == "builtin-capacitor" || id.contains("capacitor")) return "Capacitor";
+				if (id == "builtin-inductor-tht" || id.contains("inductor-tht")) return "Inductor (THT)";
+				if (id == "builtin-inductor" || id.contains("inductor")) return "Inductor";
+				if (id == "builtin-fuse-tht" || id.contains("fuse-tht")) return "Fuse (THT)";
+				if (id == "builtin-fuse" || id.contains("fuse")) return "Fuse";
+				if (id == "builtin-crystal" || id.contains("crystal")) return "Crystal / Oscillator";
+				if (id == "builtin-led-tht" || id.contains("led-tht")) return "LED (THT)";
+				if (id == "builtin-led" || id.contains("led")) return "LED";
+				if (id == "builtin-zener" || id.contains("zener")) return "Zener Diode";
+				if (id == "builtin-schottky" || id.contains("schottky")) return "Schottky Diode";
+				if (id == "builtin-diode-tht" || id.contains("diode-tht")) return "Diode (THT)";
+				if (id == "builtin-diode" || id.contains("diode")) return "Diode";
+				if (id == "builtin-bjt-npn-tht" || id.contains("bjt") && id.contains("tht")) return "Transistor (BJT) (THT)";
+				if (id == "builtin-bjt-npn" || id.contains("bjt")) return "Transistor (BJT)";
+				if (id == "builtin-mosfet-n" || id.contains("mosfet")) return "MOSFET";
+				if (id == "builtin-opamp" || id.contains("opamp")) return "Op-Amp";
+				if (id == "builtin-vreg" || id.contains("vreg")) return "Voltage Regulator";
+				if (id == "builtin-mcu" || id.contains("mcu")) return "Microcontroller (MCU)";
+				if (id == "builtin-connector-2p-tht" || id.contains("connector") && id.contains("tht")) return "Pin Header (THT)";
+				if (id == "builtin-connector-2p" || id.contains("connector")) return "Pin Header";
+				if (id == "builtin-battery" || id.contains("battery")) return "Battery / Holder";
+				if (id == "builtin-gnd" || prefix == "GND") return "Other";
+				if (id == "builtin-vcc" || prefix == "PWR") return "Other";
+
+				return c.componentType.trimmed().isEmpty() ? QString("Other") : c.componentType.trimmed();
+				};
+
+			auto loadComponentIntoEditor = [&](int index) {
+				if (index < 0 || index >= workingComponents.size())
+					return;
+
+				ComponentLibrary& comp = workingComponents[index];
+
+				const QString idLower = comp.id.trimmed().toLower();
+				const QString prefixUpper = comp.referencePrefix.trimmed().toUpper();
+				const bool isBuiltIn = idLower.startsWith("builtin-");
+
+				QString resolvedType = comp.componentType.trimmed();
+				if (isBuiltIn || resolvedType.isEmpty())
+				{
+					if (idLower == "builtin-switch" || idLower.contains("switch") || prefixUpper == "SW")
+						resolvedType = "Switch";
+					else if (idLower == "builtin-button" || idLower.contains("button"))
+						resolvedType = "Push Button";
+					else if (idLower.contains("potentiometer") || prefixUpper == "RV")
+						resolvedType = "Potentiometer";
+					else if (idLower == "builtin-resistor-tht" || idLower.contains("resistor-tht"))
+						resolvedType = "Resistor (THT)";
+					else if (idLower == "builtin-resistor" || idLower.contains("resistor") || prefixUpper == "R")
+						resolvedType = "Resistor";
+					else if (idLower == "builtin-capacitor-tht" || idLower.contains("capacitor-tht"))
+						resolvedType = "Capacitor (THT)";
+					else if (idLower == "builtin-capacitor" || idLower.contains("capacitor") || prefixUpper == "C")
+						resolvedType = "Capacitor";
+					else if (idLower == "builtin-inductor-tht" || idLower.contains("inductor-tht"))
+						resolvedType = "Inductor (THT)";
+					else if (idLower == "builtin-inductor" || idLower.contains("inductor") || prefixUpper == "L")
+						resolvedType = "Inductor";
+					else if (idLower == "builtin-fuse-tht" || idLower.contains("fuse-tht"))
+						resolvedType = "Fuse (THT)";
+					else if (idLower == "builtin-fuse" || idLower.contains("fuse") || prefixUpper == "F")
+						resolvedType = "Fuse";
+					else if (idLower.contains("crystal") || prefixUpper == "Y")
+						resolvedType = "Crystal / Oscillator";
+					else if (idLower == "builtin-led-tht" || idLower.contains("led-tht"))
+						resolvedType = "LED (THT)";
+					else if (idLower.contains("led"))
+						resolvedType = "LED";
+					else if (idLower.contains("zener"))
+						resolvedType = "Zener Diode";
+					else if (idLower.contains("schottky"))
+						resolvedType = "Schottky Diode";
+					else if (idLower == "builtin-diode-tht" || idLower.contains("diode-tht"))
+						resolvedType = "Diode (THT)";
+					else if (idLower.contains("diode") || prefixUpper == "D")
+						resolvedType = "Diode";
+					else if (idLower.contains("bjt") && idLower.contains("tht"))
+						resolvedType = "Transistor (BJT) (THT)";
+					else if (idLower.contains("bjt") || prefixUpper == "Q")
+						resolvedType = "Transistor (BJT)";
+					else if (idLower.contains("mosfet"))
+						resolvedType = "MOSFET";
+					else if (idLower.contains("opamp"))
+						resolvedType = "Op-Amp";
+					else if (idLower.contains("vreg"))
+						resolvedType = "Voltage Regulator";
+					else if (idLower.contains("mcu"))
+						resolvedType = "Microcontroller (MCU)";
+					else if (idLower.contains("connector") && idLower.contains("tht"))
+						resolvedType = "Pin Header (THT)";
+					else if (idLower.contains("connector") || prefixUpper == "J")
+						resolvedType = "Pin Header";
+					else if (idLower.contains("battery") || prefixUpper == "BT")
+						resolvedType = "Battery / Holder";
+					else if (resolvedType.isEmpty())
+						resolvedType = "Other";
+				}
+				comp.componentType = resolvedType;
+
+				int typeIdx = componentTypeComboBox->findText(comp.componentType);
+				if (typeIdx == -1 && !comp.componentType.isEmpty())
+				{
+					componentTypeComboBox->addItem(comp.componentType);
+					typeIdx = componentTypeComboBox->count() - 1;
+				}
+				if (typeIdx >= 0)
+					componentTypeComboBox->setCurrentIndex(typeIdx);
+
+				componentNameLineEdit->setText(comp.name);
+				componentReferencePrefixLineEdit->setText(comp.referencePrefix);
+
+				QJsonArray sym = m_schematicSymbols.value(comp.id);
+				QJsonArray effectiveSym = sym;
+
+				if (effectiveSym.isEmpty())
+				{
+					for (auto it = m_schematicSymbols.constBegin(); it != m_schematicSymbols.constEnd(); ++it)
+					{
+						if (it.key().compare(comp.name, Qt::CaseInsensitive) == 0 && !it.value().isEmpty())
+						{
+							effectiveSym = it.value();
+							m_schematicSymbols.insert(comp.id, effectiveSym);
+							break;
+						}
+					}
+				}
+
+				if (effectiveSym.isEmpty())
+				{
+					const QString symPath = QCoreApplication::applicationDirPath() + "/libraries/schematic_symbols.json";
+					QFile symFile(symPath);
+					if (symFile.open(QIODevice::ReadOnly))
+					{
+						const QJsonDocument doc = QJsonDocument::fromJson(symFile.readAll());
+						if (doc.isObject())
+						{
+							const QJsonObject root = doc.object();
+							if (root.contains(comp.id) && root.value(comp.id).isArray())
+							{
+								effectiveSym = root.value(comp.id).toArray();
+								m_schematicSymbols.insert(comp.id, effectiveSym);
+							}
+							else
+							{
+								for (auto it = root.begin(); it != root.end(); ++it)
+								{
+									if (it.key().compare(comp.name, Qt::CaseInsensitive) == 0 &&
+										it.value().isArray() &&
+										!it.value().toArray().isEmpty())
+									{
+										effectiveSym = it.value().toArray();
+										m_schematicSymbols.insert(comp.id, effectiveSym);
+										break;
+									}
+								}
+							}
+						}
+					}
+				}
+
+				const bool hasDrawableSymbol = std::any_of(effectiveSym.begin(), effectiveSym.end(), [](const QJsonValue& v) {
+					if (!v.isObject()) return false;
+					const QString t = v.toObject()["type"].toString();
+					return t == "line" || t == "rect" || t == "ellipse" || t == "polygon" || t == "path" || t == "pin";
+					});
+
+				if (hasDrawableSymbol)
+					populateSchematicSceneFromJson(schematicScene, effectiveSym);
+				else if (isBuiltIn)
+					populateBuiltInSchematicFallback(schematicScene, comp);
+				else
+					schematicScene->clear();
+
+				schematicScene->update();
+				schematicView->resetTransform();
+				const QRectF symBounds = schematicScene->itemsBoundingRect();
+				if (!symBounds.isEmpty())
+					schematicView->fitInView(symBounds.adjusted(-30, -30, 30, 30), Qt::KeepAspectRatio);
+				else
+					schematicView->centerOn(0, 0);
+
+				ComponentLibrary effectiveComp = comp;
+				if (effectiveComp.footprintPads.isEmpty())
+				{
+					for (const ComponentLibrary& saved : m_savedComponents)
+					{
+						const bool sameId = !saved.id.isEmpty() && saved.id == comp.id;
+						const bool sameName = !saved.name.isEmpty() &&
+							saved.name.compare(comp.name, Qt::CaseInsensitive) == 0;
+						if ((sameId || sameName) && !saved.footprintPads.isEmpty())
+						{
+							effectiveComp.footprintPads = saved.footprintPads;
+							comp.footprintPads = saved.footprintPads;
+							break;
+						}
+					}
+				}
+
+				populateFootprintSceneFromComponent(footprintScene, effectiveComp);
+				footprintScene->update();
+				footprintView->resetTransform();
+				const QRectF fpBounds = footprintScene->itemsBoundingRect();
+				if (!fpBounds.isEmpty())
+					footprintView->fitInView(fpBounds.adjusted(-30, -30, 30, 30), Qt::KeepAspectRatio);
+				else
+					footprintView->centerOn(0, 0);
+
+				syncModelsTo3DViewport(threeDViewport, comp.models3D);
+				};
+
+			int previousRow = -1;
+			connect(
+				componentLibraryListWidget,
+				&QListWidget::currentRowChanged,
+				&dialog,
+				[&](int currentRow) {
+					if (previousRow >= 0 && previousRow < workingComponents.size())
+						captureCurrentComponentState(previousRow);
+
+					previousRow = currentRow;
+					drawingTabWidget->setEnabled(currentRow >= 0);
+
+					if (currentRow >= 0)
+						loadComponentIntoEditor(currentRow);
+				}
+			);
 
 			connect(cancelButton, &QPushButton::clicked, &dialog, &QDialog::reject);
 
@@ -1021,6 +2083,7 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 					QString libFilePath = QCoreApplication::applicationDirPath() + "/libraries/components.json";
 					if (ComponentLibrary::saveLibraryToFile(workingComponents, libFilePath))
 					{
+						m_savedComponents = workingComponents;
 						reloadComponentsDock();
 						dialog.accept();
 					}
@@ -1034,10 +2097,42 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 
 			schematicScene->SetAutoAlignment(autoAlignmentCheckBox->isChecked());
 			footprintScene->setAutoAlignment(autoAlignmentCheckBox->isChecked());
-			drawingTabWidget->setEnabled(componentLibraryListWidget->currentItem() != nullptr);
+
+			if (isEditMode)
+			{
+				const QSignalBlocker blocker(componentLibraryListWidget);
+				componentLibraryListWidget->setCurrentRow(initialEditIndex);
+				previousRow = initialEditIndex;
+				drawingTabWidget->setEnabled(true);
+				loadComponentIntoEditor(initialEditIndex);
+			}
+			else
+			{
+				drawingTabWidget->setEnabled(componentLibraryListWidget->currentItem() != nullptr);
+			}
 
 			dialog.setLayout(formLayout);
+			dialog.resize(960, 680);
+
+			if (isEditMode)
+			{
+				QTimer::singleShot(0, &dialog, [schematicView, schematicScene]() {
+					QRectF b = schematicScene->itemsBoundingRect();
+					if (!b.isEmpty())
+						schematicView->fitInView(b.adjusted(-30, -30, 30, 30), Qt::KeepAspectRatio);
+					});
+			}
+
 			dialog.exec();
+		};
+
+	connect(
+		createLibraryAction,
+		&QAction::triggered,
+		this,
+		[openLibraryEditorDialog]()
+		{
+			openLibraryEditorDialog(-1);
 		}
 	);
 
@@ -1064,7 +2159,7 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 		m_componentsTree,
 		&QTreeWidget::customContextMenuRequested,
 		this,
-		[this](const QPoint& pos)
+		[this, openLibraryEditorDialog](const QPoint& pos)
 		{
 			QTreeWidgetItem* clickedItem = m_componentsTree->itemAt(pos);
 			if (!clickedItem || clickedItem->parent() == nullptr)
@@ -1124,7 +2219,17 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 			}
 			else if (selectedAction == editAction)
 			{
-				// Düzenleme işlemi buraya gelecek
+				int compIdx = -1;
+				for (int i = 0; i < m_savedComponents.size(); ++i)
+				{
+					if (m_savedComponents[i].id == componentId)
+					{
+						compIdx = i;
+						break;
+					}
+				}
+				if (compIdx != -1)
+					openLibraryEditorDialog(compIdx);
 			}
 		}
 	);
@@ -1330,7 +2435,11 @@ QJsonArray pcb_lite::serializeSchematicScene(QGraphicsScene* scene) const
 		else if (auto* rect = dynamic_cast<QGraphicsRectItem*>(item))
 		{
 			QRectF r = rect->rect();
-			obj["type"] = "rect";
+			const bool isPin = (rect->data(0).toString() == "Pin");
+			obj["type"] = isPin ? "pin" : "rect";
+			obj["isPin"] = isPin;
+			if (isPin)
+				obj["pinNumber"] = rect->data(1).isValid() ? rect->data(1).toInt() : 1;
 			obj["x"] = r.x();
 			obj["y"] = r.y();
 			obj["w"] = r.width();
@@ -1531,7 +2640,6 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	schematicView->setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
 	schematicView->centerOn(0, 0);
 
-	// Sağ tık menüsünden (Place Component) aktif sekmenin sahnesine ve görünümüne erişim için
 	page->setProperty("schematicScene", QVariant::fromValue<QObject*>(schematicScene));
 	page->setProperty("schematicView", QVariant::fromValue<QObject*>(schematicView));
 	page->setProperty("modeStack", QVariant::fromValue<QObject*>(modeStack));
@@ -1539,80 +2647,61 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	schematicLayout->addWidget(schematicToolBar);
 	schematicLayout->addWidget(schematicView, 1);
 
-	connect(
-		selectAction,
-		&QAction::triggered,
-		page,
-		[schematicScene, schematicView]()
+	connect(selectAction, &QAction::triggered, page, [schematicScene, schematicView]() {
+		schematicScene->setPcbLiteSchematicDrawingTool(PcbLiteSchematicDrawingTool::None);
+		schematicView->viewport()->setCursor(Qt::ArrowCursor);
+		});
+
+	connect(wireAction, &QAction::triggered, page, [schematicScene, schematicView]() {
+		schematicScene->setPcbLiteSchematicDrawingTool(PcbLiteSchematicDrawingTool::Wire);
+		schematicView->viewport()->setCursor(Qt::CrossCursor);
+		});
+
+	connect(addComponentAction, &QAction::triggered, page, [this, schematicScene, schematicView]() {
+		if (m_savedComponents.isEmpty())
+			return;
+
+		QDialog pickDialog(this);
+		pickDialog.setWindowTitle("Add Component");
+		pickDialog.setMinimumSize(360, 420);
+
+		QVBoxLayout* layout = new QVBoxLayout(&pickDialog);
+		QListWidget* list = new QListWidget(&pickDialog);
+
+		for (const ComponentLibrary& comp : m_savedComponents)
 		{
-			schematicScene->setPcbLiteSchematicDrawingTool(PcbLiteSchematicDrawingTool::None);
-			schematicView->viewport()->setCursor(Qt::ArrowCursor);
+			QString label = QString("%1  [%2]  -  %3").arg(comp.name, comp.referencePrefix, comp.componentType);
+			list->addItem(label);
 		}
-	);
+		list->setCurrentRow(0);
 
-	connect(
-		wireAction,
-		&QAction::triggered,
-		page,
-		[schematicScene, schematicView]()
+		QHBoxLayout* btnLayout = new QHBoxLayout();
+		QPushButton* cancelBtn = new QPushButton("Cancel", &pickDialog);
+		QPushButton* placeBtn = new QPushButton("Place", &pickDialog);
+		placeBtn->setDefault(true);
+		btnLayout->addStretch();
+		btnLayout->addWidget(cancelBtn);
+		btnLayout->addWidget(placeBtn);
+
+		layout->addWidget(list, 1);
+		layout->addLayout(btnLayout);
+
+		connect(cancelBtn, &QPushButton::clicked, &pickDialog, &QDialog::reject);
+		connect(placeBtn, &QPushButton::clicked, &pickDialog, &QDialog::accept);
+		connect(list, &QListWidget::itemDoubleClicked, &pickDialog, &QDialog::accept);
+
+		if (pickDialog.exec() == QDialog::Accepted)
 		{
-			schematicScene->setPcbLiteSchematicDrawingTool(PcbLiteSchematicDrawingTool::Wire);
-			schematicView->viewport()->setCursor(Qt::CrossCursor);
-		}
-	);
-
-	connect(
-		addComponentAction,
-		&QAction::triggered,
-		page,
-		[this, schematicScene, schematicView]()
-		{
-			if (m_savedComponents.isEmpty())
-				return;
-
-			QDialog pickDialog(this);
-			pickDialog.setWindowTitle("Add Component");
-			pickDialog.setMinimumSize(360, 420);
-
-			QVBoxLayout* layout = new QVBoxLayout(&pickDialog);
-			QListWidget* list = new QListWidget(&pickDialog);
-
-			for (const ComponentLibrary& comp : m_savedComponents)
+			int row = list->currentRow();
+			if (row >= 0 && row < m_savedComponents.size())
 			{
-				QString label = QString("%1  [%2]  -  %3")
-					.arg(comp.name, comp.referencePrefix, comp.componentType);
-				list->addItem(label);
-			}
-			list->setCurrentRow(0);
-
-			QHBoxLayout* btnLayout = new QHBoxLayout();
-			QPushButton* cancelBtn = new QPushButton("Cancel", &pickDialog);
-			QPushButton* placeBtn = new QPushButton("Place", &pickDialog);
-			placeBtn->setDefault(true);
-			btnLayout->addStretch();
-			btnLayout->addWidget(cancelBtn);
-			btnLayout->addWidget(placeBtn);
-
-			layout->addWidget(list, 1);
-			layout->addLayout(btnLayout);
-
-			connect(cancelBtn, &QPushButton::clicked, &pickDialog, &QDialog::reject);
-			connect(placeBtn, &QPushButton::clicked, &pickDialog, &QDialog::accept);
-			connect(list, &QListWidget::itemDoubleClicked, &pickDialog, &QDialog::accept);
-
-			if (pickDialog.exec() == QDialog::Accepted)
-			{
-				int row = list->currentRow();
-				if (row >= 0 && row < m_savedComponents.size())
-				{
-					const ComponentLibrary& chosen = m_savedComponents[row];
-					QJsonArray symData = m_schematicSymbols.value(chosen.id);
-					schematicScene->startPlacingComponent(chosen, symData);
-					schematicView->viewport()->setCursor(Qt::CrossCursor);
-				}
+				const ComponentLibrary& chosen = m_savedComponents[row];
+				QJsonArray symData = m_schematicSymbols.value(chosen.id);
+				schematicScene->startPlacingComponent(chosen, symData);
+				schematicView->viewport()->setCursor(Qt::CrossCursor);
 			}
 		}
-	);
+		});
 
 	QWidget* footprintPage = new QWidget(modeStack);
 	QVBoxLayout* footprintLayout = new QVBoxLayout(footprintPage);
@@ -1635,15 +2724,9 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	footprintLayout->addWidget(footprintToolBar);
 	footprintLayout->addWidget(footprintView, 1);
 
-	connect(
-		syncFromSchematicAction,
-		&QAction::triggered,
-		page,
-		[this, schematicScene, footprintScene]()
-		{
-			syncSchematicToFootprintScene(schematicScene, footprintScene, m_savedComponents);
-		}
-	);
+	connect(syncFromSchematicAction, &QAction::triggered, page, [this, schematicScene, footprintScene]() {
+		syncSchematicToFootprintScene(schematicScene, footprintScene, m_savedComponents);
+		});
 
 	QWidget* threeDPage = new QWidget(modeStack);
 	QVBoxLayout* threeDLayout = new QVBoxLayout(threeDPage);
@@ -1749,7 +2832,6 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 
 QPointF pcb_lite_scene::snapToGrid(const QPointF& pos, qreal gridSize) const
 {
-	// Önce yakındaki bir pin ucuna yapışmayı dene (wire tam pinin merkezine otursun)
 	constexpr qreal pinSnapRadius = 12.0;
 	QPointF bestPin;
 	qreal bestDist = pinSnapRadius;
@@ -2038,7 +3120,6 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 	QColor pinColor = isPreview ? QColor(255, 189, 89, 160) : QColor("#ffbd59");
 	bool builtCustom = false;
 
-	// Özel çizilmiş sembol varsa onu yükle
 	if (!symbolData.isEmpty())
 	{
 		for (const QJsonValue& val : symbolData)
@@ -2054,7 +3135,19 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			if (penWidth <= 0.0) penWidth = 2.0;
 			QPen pen(penColor, penWidth);
 
-			if (type == "line")
+			if (type == "pin")
+			{
+				const qreal r = 3.5;
+				auto* item = new QGraphicsRectItem(-r, -r, r * 2, r * 2, group);
+				item->setPen(QPen(pinColor, 1.2));
+				item->setBrush(QBrush(pinColor));
+				item->setData(0, "Pin");
+				item->setData(1, obj["pinNumber"].toInt(1));
+				item->setZValue(5);
+				item->setPos(pos);
+				builtCustom = true;
+			}
+			else if (type == "line")
 			{
 				auto* item = new QGraphicsLineItem(obj["x1"].toDouble(), obj["y1"].toDouble(), obj["x2"].toDouble(), obj["y2"].toDouble(), group);
 				item->setPen(pen);
@@ -2065,6 +3158,13 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			{
 				auto* item = new QGraphicsRectItem(obj["x"].toDouble(), obj["y"].toDouble(), obj["w"].toDouble(), obj["h"].toDouble(), group);
 				item->setPen(pen);
+				if (obj["isPin"].toBool())
+				{
+					item->setBrush(QBrush(pinColor));
+					item->setData(0, "Pin");
+					item->setData(1, obj["pinNumber"].toInt(1));
+					item->setZValue(5);
+				}
 				item->setPos(pos);
 				builtCustom = true;
 			}
@@ -2138,7 +3238,6 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			}
 		}
 
-		// Özel sembolleri merkeze alıp grid'e hizala
 		QRectF rawBounds = group->childrenBoundingRect();
 		if (!rawBounds.isEmpty())
 		{
@@ -2152,7 +3251,6 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 		}
 	}
 
-	// Yerleşik bileşenler (Tam 10px grid hizalı, büyütülmüş ve Kare Pin noktalı)
 	if (!builtCustom)
 	{
 		QPen bodyPen(fallbackColor, 2.2);
@@ -2189,7 +3287,7 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			addLine(-14, -10, 14, -10);
 			addPin(0, 20);
 		}
-		else if (comp.componentType == "Resistor")
+		else if (comp.componentType == "Resistor" || comp.componentType == "Resistor (THT)")
 		{
 			auto* body = new QGraphicsRectItem(-30, -12, 60, 24, group);
 			body->setPen(bodyPen);
@@ -2211,7 +3309,7 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			addPin(50, 0);
 			addPin(0, -30);
 		}
-		else if (comp.componentType == "Capacitor")
+		else if (comp.componentType == "Capacitor" || comp.componentType == "Capacitor (THT)")
 		{
 			addLine(-50, 0, -8, 0);
 			addLine(-8, -20, -8, 20);
@@ -2220,7 +3318,7 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			addPin(-50, 0);
 			addPin(50, 0);
 		}
-		else if (comp.componentType == "Inductor")
+		else if (comp.componentType == "Inductor" || comp.componentType == "Inductor (THT)")
 		{
 			QPainterPath path;
 			path.moveTo(-50, 0);
@@ -2236,7 +3334,7 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			addPin(-50, 0);
 			addPin(50, 0);
 		}
-		else if (comp.componentType == "Fuse")
+		else if (comp.componentType == "Fuse" || comp.componentType == "Fuse (THT)")
 		{
 			auto* body = new QGraphicsRectItem(-28, -10, 56, 20, group);
 			body->setPen(bodyPen);
@@ -2255,7 +3353,9 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			addPin(-40, 0);
 			addPin(40, 0);
 		}
-		else if (comp.componentType == "Diode" || comp.componentType == "LED" || comp.componentType == "Zener Diode" || comp.componentType == "Schottky Diode")
+		else if (comp.componentType == "Diode" || comp.componentType == "Diode (THT)" ||
+			comp.componentType == "LED" || comp.componentType == "LED (THT)" ||
+			comp.componentType == "Zener Diode" || comp.componentType == "Schottky Diode")
 		{
 			QPolygonF tri;
 			tri << QPointF(-14, -14) << QPointF(-14, 14) << QPointF(14, 0);
@@ -2279,7 +3379,7 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 				addLine(14, 14, 8, 14);
 				addLine(8, 14, 8, 8);
 			}
-			else if (comp.componentType == "LED")
+			else if (comp.componentType == "LED" || comp.componentType == "LED (THT)")
 			{
 				addLine(4, -20, 16, -32);
 				addLine(16, -32, 10, -32);
@@ -2289,7 +3389,7 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 				addLine(26, -26, 26, -20);
 			}
 		}
-		else if (comp.componentType == "Transistor (BJT)")
+		else if (comp.componentType == "Transistor (BJT)" || comp.componentType == "Transistor (BJT) (THT)")
 		{
 			auto* circle = new QGraphicsEllipseItem(-24, -24, 48, 48, group);
 			circle->setPen(bodyPen);
@@ -2370,7 +3470,7 @@ QGraphicsItemGroup* pcb_lite_scene::buildComponentGraphics(const ComponentLibrar
 			addPin(-40, 0);
 			addPin(40, 0);
 		}
-		else if (comp.componentType == "Pin Header")
+		else if (comp.componentType == "Pin Header" || comp.componentType == "Pin Header (THT)")
 		{
 			auto* body = new QGraphicsRectItem(-20, -24, 40, 48, group);
 			body->setPen(bodyPen);

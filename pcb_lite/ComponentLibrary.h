@@ -16,7 +16,11 @@ struct FootprintPadData
 	double height = 0.0;
 	double rotation = 0.0;
 	bool isRound = false;
+	QString shapeType = "rect"; // "rect", "round", "octagon", "roundedRect"
 	int layerId = 1;
+	QColor strokeColor = QColor("#ffbd59");
+	qreal strokeWidth = 1.0;
+	Qt::PenStyle strokeStyle = Qt::SolidLine;
 
 	QJsonObject toJson() const;
 	static FootprintPadData fromJson(const QJsonObject& obj);
@@ -54,5 +58,4 @@ public:
 	static QList<ComponentLibrary> loadLibraryFromFile(const QString& filePath);
 
 	static ComponentLibrary* getComponentByID(QList<ComponentLibrary>& components, const QString& id);
-
 };

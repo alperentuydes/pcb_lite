@@ -30,10 +30,11 @@ namespace
 {
 	constexpr qreal kFootprintGridSize = 10.0;
 
+	// pcb_lite.cpp'nin data(0)="Pad", data(1)=isRound, data(2)=padNum/netName, data(3)=shapeType anahtarlarýyla çakýþmamasý için 10+
 	enum PadDataKey
 	{
-		PadRectKey = 1,
-		PadShapeKey = 2
+		PadRectKey = 10,
+		PadShapeKey = 11
 	};
 
 	QPainterPath buildPadPath(const QRectF& rect, PadShape shape)
@@ -754,6 +755,24 @@ void FootprintScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
 				currentPadItem->setFlag(QGraphicsPathItem::ItemIsSelectable);
 				currentPadItem->setFlag(QGraphicsPathItem::ItemIsMovable);
 				currentPadItem->setData(PadShapeKey, static_cast<int>(footprintDrawingState.padShape));
+				currentPadItem->setData(0, "Pad");
+				currentPadItem->setData(1, footprintDrawingState.padShape == PadShape::Round);
+				switch (footprintDrawingState.padShape)
+				{
+				case PadShape::Round:
+					currentPadItem->setData(3, "round");
+					break;
+				case PadShape::Octagonal:
+					currentPadItem->setData(3, "octagon");
+					break;
+				case PadShape::RoundedRectangle:
+					currentPadItem->setData(3, "roundedRect");
+					break;
+				case PadShape::Rectangular:
+				default:
+					currentPadItem->setData(3, "rect");
+					break;
+				}
 
 				currentRectWidth = new QGraphicsLineItem();
 				currentRectWidth->setPen(padDashPen);
