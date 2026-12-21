@@ -48,12 +48,25 @@
 #include <qtimer.h>
 #include <QMap>
 #include <QMenu>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPrinter>
+#include <QPrintDialog>
+#include <QPdfWriter>
+#include <QScrollArea>
+#include <QGroupBox>
+#include <QTabBar>
+#include <QPageSize>
+#include <QPageLayout>
+#include <QDateTime>
+#include <functional>
 #include <QPainterPath>
 #include <QPolygonF>
 #include <QPushButton>
 #include <QQuickItem>
 #include <QScrollBar>
 #include <QSpinBox>
+#include <QShortcut>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QToolButton>
@@ -62,6 +75,508 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#include <QMouseEvent>
+#include <memory>
+
+namespace
+{
+	struct BoardDrawingState
+	{
+		enum class Tool { None, Line, Rectangle, Ellipse, Curve, Triangle, Remove, Reshape };
+		Tool activeTool = Tool::None;
+		QGraphicsItem* boardItem = nullptr;
+		QGraphicsItem* previewItem = nullptr;
+		bool dragging = false;
+		QPointF startPos;
+		QPainterPath curvePath;
+	};
+
+	static void styleBoardItem(QGraphicsItem* item, bool isPreview = false)
+	{
+		if (!item)
+			return;
+
+		QPen pen(QColor("#88c999"), isPreview ? 1.5 : 2.0, isPreview ? Qt::DashLine : Qt::SolidLine);
+		QBrush brush(isPreview ? QColor(13, 59, 20, 110) : QColor("#0d3b14"));
+
+		if (auto* rect = dynamic_cast<QGraphicsRectItem*>(item))
+		{
+			rect->setPen(pen);
+			rect->setBrush(brush);
+		}
+		else if (auto* ell = dynamic_cast<QGraphicsEllipseItem*>(item))
+		{
+			ell->setPen(pen);
+			ell->setBrush(brush);
+		}
+		else if (auto* poly = dynamic_cast<QGraphicsPolygonItem*>(item))
+		{
+			poly->setPen(pen);
+			poly->setBrush(brush);
+		}
+		else if (auto* path = dynamic_cast<QGraphicsPathItem*>(item))
+		{
+			path->setPen(pen);
+			path->setBrush(brush);
+		}
+		else if (auto* line = dynamic_cast<QGraphicsLineItem*>(item))
+		{
+			line->setPen(QPen(QColor("#88c999"), 2.2, isPreview ? Qt::DashLine : Qt::SolidLine));
+		}
+
+		item->setZValue(-20);
+		item->setData(0, "BoardOutline");
+		item->setFlag(QGraphicsItem::ItemIsSelectable, !isPreview);
+		item->setFlag(QGraphicsItem::ItemIsMovable, !isPreview);
+	}
+
+	class BoardViewportFilter : public QObject
+	{
+	public:
+		BoardViewportFilter(
+			QGraphicsView* view,
+			QGraphicsScene* scene,
+			std::shared_ptr<BoardDrawingState> state,
+			QObject* parent = nullptr)
+			: QObject(parent), m_view(view), m_scene(scene), m_state(std::move(state))
+		{
+		}
+
+	protected:
+		bool eventFilter(QObject* watched, QEvent* event) override
+		{
+			if (!m_view || !m_scene || !m_state || watched != m_view->viewport())
+				return QObject::eventFilter(watched, event);
+
+			using Tool = BoardDrawingState::Tool;
+			if (m_state->activeTool == Tool::None || m_state->activeTool == Tool::Reshape)
+				return false;
+
+			if (event->type() == QEvent::MouseButtonPress)
+			{
+				auto* me = static_cast<QMouseEvent*>(event);
+				if (me->button() != Qt::LeftButton)
+					return false;
+
+				const QPointF scenePos = m_view->mapToScene(me->pos());
+
+				if (m_state->activeTool == Tool::Remove)
+				{
+					QGraphicsItem* hit = m_scene->itemAt(scenePos, QTransform());
+					if (hit && hit->data(0).toString() == "BoardOutline")
+					{
+						if (hit == m_state->boardItem)
+							m_state->boardItem = nullptr;
+						m_scene->removeItem(hit);
+						delete hit;
+					}
+					return true;
+				}
+
+				m_state->dragging = true;
+				m_state->startPos = scenePos;
+
+				if (m_state->previewItem)
+				{
+					m_scene->removeItem(m_state->previewItem);
+					delete m_state->previewItem;
+					m_state->previewItem = nullptr;
+				}
+
+				if (m_state->activeTool == Tool::Rectangle)
+				{
+					auto* r = m_scene->addRect(QRectF(scenePos, scenePos));
+					styleBoardItem(r, true);
+					m_state->previewItem = r;
+				}
+				else if (m_state->activeTool == Tool::Ellipse)
+				{
+					auto* e = m_scene->addEllipse(QRectF(scenePos, scenePos));
+					styleBoardItem(e, true);
+					m_state->previewItem = e;
+				}
+				else if (m_state->activeTool == Tool::Line)
+				{
+					auto* l = m_scene->addLine(QLineF(scenePos, scenePos));
+					styleBoardItem(l, true);
+					m_state->previewItem = l;
+				}
+				else if (m_state->activeTool == Tool::Curve)
+				{
+					m_state->curvePath = QPainterPath(scenePos);
+					auto* p = m_scene->addPath(m_state->curvePath);
+					styleBoardItem(p, true);
+					m_state->previewItem = p;
+				}
+				else if (m_state->activeTool == Tool::Triangle)
+				{
+					QPolygonF tri;
+					tri << scenePos << scenePos << scenePos;
+					auto* pg = m_scene->addPolygon(tri);
+					styleBoardItem(pg, true);
+					m_state->previewItem = pg;
+				}
+				return true;
+			}
+
+			if (event->type() == QEvent::MouseMove && m_state->dragging && m_state->previewItem)
+			{
+				auto* me = static_cast<QMouseEvent*>(event);
+				const QPointF curPos = m_view->mapToScene(me->pos());
+
+				if (auto* r = dynamic_cast<QGraphicsRectItem*>(m_state->previewItem))
+					r->setRect(QRectF(m_state->startPos, curPos).normalized());
+				else if (auto* e = dynamic_cast<QGraphicsEllipseItem*>(m_state->previewItem))
+					e->setRect(QRectF(m_state->startPos, curPos).normalized());
+				else if (auto* l = dynamic_cast<QGraphicsLineItem*>(m_state->previewItem))
+					l->setLine(QLineF(m_state->startPos, curPos));
+				else if (auto* pg = dynamic_cast<QGraphicsPolygonItem*>(m_state->previewItem))
+				{
+					// Isosceles triangle inscribed in the dragged rectangle
+					const QRectF bb = QRectF(m_state->startPos, curPos).normalized();
+					QPolygonF tri;
+					tri << QPointF(bb.left(), bb.bottom())
+						<< QPointF(bb.right(), bb.bottom())
+						<< QPointF(bb.center().x(), bb.top());
+					pg->setPolygon(tri);
+				}
+				else if (auto* p = dynamic_cast<QGraphicsPathItem*>(m_state->previewItem))
+				{
+					m_state->curvePath.lineTo(curPos);
+					p->setPath(m_state->curvePath);
+				}
+				return true;
+			}
+
+			if (event->type() == QEvent::MouseButtonRelease && m_state->dragging)
+			{
+				auto* me = static_cast<QMouseEvent*>(event);
+				if (me->button() != Qt::LeftButton)
+					return false;
+
+				m_state->dragging = false;
+
+				if (m_state->previewItem)
+				{
+					if (m_state->activeTool == Tool::Rectangle || m_state->activeTool == Tool::Ellipse || m_state->activeTool == Tool::Triangle)
+					{
+						if (m_state->boardItem && m_state->boardItem != m_state->previewItem)
+						{
+							m_scene->removeItem(m_state->boardItem);
+							delete m_state->boardItem;
+						}
+						m_state->boardItem = m_state->previewItem;
+					}
+					styleBoardItem(m_state->previewItem, false);
+					m_state->previewItem = nullptr;
+					// One shape per pick: return to select mode so components/footprints can be selected
+					m_state->activeTool = Tool::None;
+					m_view->viewport()->setCursor(Qt::ArrowCursor);
+				}
+				return true;
+			}
+
+			return false;
+		}
+
+	private:
+		QGraphicsView* m_view = nullptr;
+		QGraphicsScene* m_scene = nullptr;
+		std::shared_ptr<BoardDrawingState> m_state;
+	};
+
+	struct TraceRouteState
+	{
+		bool modeEnabled = false;
+		bool routing = false;
+		QList<QPointF> points;
+		QGraphicsPathItem* preview = nullptr;
+		QGraphicsItem* startPad = nullptr;
+		QString netName;
+		qreal width = 4.0;
+		std::function<void()> onTracksChanged;
+	};
+
+	// Altium benzeri: önce eksene paralel, sonra 45° ile hedefe
+	static QPointF route45Corner(const QPointF& from, const QPointF& to)
+	{
+		const qreal dx = to.x() - from.x();
+		const qreal dy = to.y() - from.y();
+		const qreal adx = std::abs(dx);
+		const qreal ady = std::abs(dy);
+		const qreal sx = dx < 0.0 ? -1.0 : 1.0;
+		const qreal sy = dy < 0.0 ? -1.0 : 1.0;
+		if (adx >= ady)
+			return QPointF(from.x() + sx * (adx - ady), from.y());
+		return QPointF(from.x(), from.y() + sy * (ady - adx));
+	}
+
+	class TraceRoutingFilter : public QObject
+	{
+	public:
+		TraceRoutingFilter(QGraphicsView* view, FootprintScene* scene, std::shared_ptr<TraceRouteState> state,
+			std::shared_ptr<BoardDrawingState> board, QAction* routeAction, QObject* parent = nullptr)
+			: QObject(parent), m_view(view), m_scene(scene), m_state(std::move(state)),
+			m_board(std::move(board)), m_routeAction(routeAction)
+		{
+		}
+
+		void setRouteModeEnabled(bool on)
+		{
+			m_state->modeEnabled = on;
+			if (on)
+			{
+				m_board->activeTool = BoardDrawingState::Tool::None;
+				m_view->viewport()->setCursor(Qt::CrossCursor);
+			}
+			else
+			{
+				cancelRoute();
+				m_view->viewport()->setCursor(Qt::ArrowCursor);
+			}
+		}
+
+	protected:
+		bool eventFilter(QObject* watched, QEvent* event) override
+		{
+			if (!m_view || !m_scene || !m_state || !m_board)
+				return QObject::eventFilter(watched, event);
+
+			if (watched == m_view && event->type() == QEvent::KeyPress)
+			{
+				auto* ke = static_cast<QKeyEvent*>(event);
+				if (ke->key() == Qt::Key_Escape)
+				{
+					if (m_state->routing)
+					{
+						cancelRoute();
+						return true;
+					}
+					if (m_state->modeEnabled && m_routeAction)
+					{
+						m_routeAction->setChecked(false);
+						return true;
+					}
+					return false;
+				}
+				if ((ke->key() == Qt::Key_Delete || ke->key() == Qt::Key_Backspace) && !m_state->routing)
+					return deleteSelectedTracks();
+				return false;
+			}
+
+			if (watched != m_view->viewport() || !isRouteActive())
+				return QObject::eventFilter(watched, event);
+
+			if (event->type() == QEvent::MouseButtonPress)
+			{
+				auto* me = static_cast<QMouseEvent*>(event);
+				if (me->button() != Qt::LeftButton)
+					return false;
+
+				syncRouteWidth();
+				const QPointF rawPos = m_view->mapToScene(me->pos());
+				QGraphicsItem* pad = padAt(rawPos);
+
+				if (!m_state->routing)
+				{
+					if (pad)
+					{
+						m_state->routing = true;
+						m_state->startPad = pad;
+						m_state->netName = pad->data(2).toString();
+						m_state->points.clear();
+						m_state->points.append(padCenter(pad));
+						ensurePreview();
+					}
+					if (pad)
+						return true;
+					// Pad değilse tıklama seçime (track seçimi, kutu seçimi) bırakılır
+					return false;
+				}
+
+				if (pad)
+				{
+					if (pad == m_state->startPad)
+						return true;
+					appendSegment(padCenter(pad));
+					commitTrack();
+					endRoute();
+					return true;
+				}
+
+				appendSegment(snapPoint(rawPos));
+				return true;
+			}
+
+			if (event->type() == QEvent::MouseMove && m_state->routing && m_state->preview)
+			{
+				syncRouteWidth();
+				auto* me = static_cast<QMouseEvent*>(event);
+				const QPointF cursor = snapPoint(m_view->mapToScene(me->pos()));
+				QPainterPath path;
+				path.moveTo(m_state->points.first());
+				for (int i = 1; i < m_state->points.size(); ++i)
+					path.lineTo(m_state->points[i]);
+				path.lineTo(route45Corner(m_state->points.last(), cursor));
+				path.lineTo(cursor);
+				m_state->preview->setPath(path);
+				return false;
+			}
+
+			if (event->type() == QEvent::MouseButtonRelease)
+			{
+				auto* me = static_cast<QMouseEvent*>(event);
+				if (me->button() == Qt::RightButton && m_state->routing)
+				{
+					cancelRoute();
+					return true;
+				}
+			}
+
+			return QObject::eventFilter(watched, event);
+		}
+
+	private:
+		bool isRouteActive() const
+		{
+			return m_state->modeEnabled && m_board->activeTool == BoardDrawingState::Tool::None;
+		}
+
+		QGraphicsItem* padAt(const QPointF& p) const
+		{
+			const QList<QGraphicsItem*> hits = m_scene->items(QRectF(p.x() - 1.0, p.y() - 1.0, 2.0, 2.0), Qt::IntersectsItemShape, Qt::DescendingOrder);
+			for (QGraphicsItem* it : hits)
+			{
+				if (it && it->data(0).toString() == "Pad")
+					return it;
+			}
+			return nullptr;
+		}
+
+		static QPointF padCenter(QGraphicsItem* pad)
+		{
+			return pad->sceneBoundingRect().center();
+		}
+
+		static QPointF snapPoint(const QPointF& p)
+		{
+			return QPointF(qRound(p.x() / 5.0) * 5.0, qRound(p.y() / 5.0) * 5.0);
+		}
+
+		void appendSegment(const QPointF& to)
+		{
+			const QPointF from = m_state->points.last();
+			const QPointF corner = route45Corner(from, to);
+			if ((corner - from).manhattanLength() > 0.01 && (corner - to).manhattanLength() > 0.01)
+				m_state->points.append(corner);
+			if ((to - m_state->points.last()).manhattanLength() > 0.01)
+				m_state->points.append(to);
+		}
+
+		void ensurePreview()
+		{
+			if (m_state->preview)
+				return;
+			m_state->preview = new QGraphicsPathItem();
+			m_state->preview->setPen(QPen(QColor(255, 189, 89, 170), m_routeWidth, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+			m_state->preview->setData(0, "TrackPreview");
+			m_state->preview->setZValue(2);
+			m_scene->addItem(m_state->preview);
+		}
+
+		// Route çizilirken genişlik değişirse: o ana kadarki parça eski genişlikle kaydedilir, yeni parça yeni genişlikle devam eder
+		void syncRouteWidth()
+		{
+			if (!m_state->routing)
+			{
+				m_routeWidth = m_state->width;
+				return;
+			}
+			if (qFuzzyCompare(m_state->width, m_routeWidth))
+				return;
+			if (m_state->points.size() >= 2)
+			{
+				commitTrack();
+				const QPointF last = m_state->points.last();
+				m_state->points.clear();
+				m_state->points.append(last);
+			}
+			m_routeWidth = m_state->width;
+			if (m_state->preview)
+				m_state->preview->setPen(QPen(QColor(255, 189, 89, 170), m_routeWidth, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+		}
+
+		void commitTrack()
+		{
+			if (m_state->points.size() < 2)
+				return;
+
+			QPainterPath path;
+			path.moveTo(m_state->points.first());
+			for (int i = 1; i < m_state->points.size(); ++i)
+				path.lineTo(m_state->points[i]);
+
+			auto* track = new QGraphicsPathItem(path);
+			track->setPen(QPen(QColor("#ffbd59"), m_routeWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+			track->setBrush(Qt::NoBrush);
+			track->setData(0, "Track");
+			track->setData(2, m_state->netName);
+			track->setFlag(QGraphicsItem::ItemIsSelectable, true);
+			track->setZValue(1);
+			m_scene->addItem(track);
+
+			if (m_state->onTracksChanged)
+				m_state->onTracksChanged();
+		}
+
+		void endRoute()
+		{
+			if (m_state->preview)
+			{
+				m_scene->removeItem(m_state->preview);
+				delete m_state->preview;
+				m_state->preview = nullptr;
+			}
+			m_state->routing = false;
+			m_state->startPad = nullptr;
+			m_state->netName.clear();
+			m_state->points.clear();
+		}
+
+		void cancelRoute()
+		{
+			endRoute();
+		}
+
+		bool deleteSelectedTracks()
+		{
+			QList<QGraphicsItem*> selectedTracks;
+			for (QGraphicsItem* it : m_scene->selectedItems())
+			{
+				if (it && it->data(0).toString() == "Track")
+					selectedTracks.append(it);
+			}
+			if (selectedTracks.isEmpty())
+				return false;
+
+			for (QGraphicsItem* it : selectedTracks)
+			{
+				m_scene->removeItem(it);
+				delete it;
+			}
+			if (m_state->onTracksChanged)
+				m_state->onTracksChanged();
+			return true;
+		}
+
+		QGraphicsView* m_view = nullptr;
+		FootprintScene* m_scene = nullptr;
+		std::shared_ptr<TraceRouteState> m_state;
+		qreal m_routeWidth = 4.0; // Mevcut route parçasının genişliği
+		std::shared_ptr<BoardDrawingState> m_board;
+		QAction* m_routeAction = nullptr;
+	};
+} // namespace
 
 // =============================================================================
 // NETLIST VE FOOTPRINT SENKRONİZASYON YARDIMCILARI
@@ -98,6 +613,33 @@ struct FootprintShapeData
 // qreal strokeWidth = 1.0;
 // Qt::PenStyle strokeStyle = Qt::SolidLine;
 
+// Bir noktanın bir polyline'a (wire gövdesi) en kısa uzaklığı
+static qreal distanceToPolyline(const QPointF& p, const QList<QPointF>& pts)
+{
+	if (pts.isEmpty())
+		return 1e18;
+	if (pts.size() == 1)
+		return QLineF(p, pts.first()).length();
+
+	qreal best = 1e18;
+	for (int i = 1; i < pts.size(); ++i)
+	{
+		const QPointF a = pts[i - 1];
+		const QPointF ab = pts[i] - a;
+		const qreal len2 = ab.x() * ab.x() + ab.y() * ab.y();
+		qreal t = 0.0;
+		if (len2 > 1e-9)
+		{
+			const QPointF ap = p - a;
+			t = (ap.x() * ab.x() + ap.y() * ab.y()) / len2;
+			t = qBound(0.0, t, 1.0);
+		}
+		const QPointF proj = a + ab * t;
+		best = qMin(best, QLineF(p, proj).length());
+	}
+	return best;
+}
+
 static QList<NetConnection> buildSchematicNetlist(
 	const QList<PlacedComponentData>& components,
 	const QList<WireData>& wires)
@@ -108,25 +650,45 @@ static QList<NetConnection> buildSchematicNetlist(
 		if (!c.group)
 			continue;
 
-		int fallbackIdx = 1;
+		QList<QGraphicsItem*> pinItems;
 		for (QGraphicsItem* child : c.group->childItems())
 		{
-			if (!child || child->data(0).toString() != "Pin")
-				continue;
+			if (child && child->data(0).toString() == "Pin")
+				pinItems.append(child);
+		}
 
+		// Pin numaraları bileşen içinde benzersiz değilse (ör. hepsi 1) sıra numarası kullan
+		QSet<int> seen;
+		bool unique = true;
+		for (QGraphicsItem* pi : pinItems)
+		{
+			const int num = pi->data(1).isValid() ? pi->data(1).toInt() : 0;
+			if (num <= 0 || seen.contains(num))
+			{
+				unique = false;
+				break;
+			}
+			seen.insert(num);
+		}
+
+		int idx = 1;
+		for (QGraphicsItem* pi : pinItems)
+		{
 			NetPinRef ref;
 			ref.reference = c.reference;
-			ref.pinNumber = child->data(1).isValid() ? child->data(1).toInt() : fallbackIdx;
-			ref.scenePos = child->sceneBoundingRect().center();
+			ref.pinNumber = unique ? pi->data(1).toInt() : idx;
+			ref.scenePos = pi->sceneBoundingRect().center();
 			allPins.append(ref);
-			++fallbackIdx;
+			++idx;
 		}
 	}
 
-	// Basit birleşik-bulma (Disjoint Set) ile aynı wire üzerinde buluşan pinleri grupla
+	// Düğümler: önce pin'ler, sonra wire'lar
+	const int pinCount = allPins.size();
+	const int nodeCount = pinCount + wires.size();
 	QList<int> parent;
-	parent.reserve(allPins.size());
-	for (int i = 0; i < allPins.size(); ++i)
+	parent.reserve(nodeCount);
+	for (int i = 0; i < nodeCount; ++i)
 		parent.append(i);
 
 	auto findRoot = [&](int x) {
@@ -137,47 +699,58 @@ static QList<NetConnection> buildSchematicNetlist(
 		}
 		return x;
 		};
-
 	auto unite = [&](int a, int b) {
-		int ra = findRoot(a);
-		int rb = findRoot(b);
+		const int ra = findRoot(a);
+		const int rb = findRoot(b);
 		if (ra != rb)
 			parent[rb] = ra;
 		};
 
-	QMap<int, QString> rootNames;
 	const qreal tol = 2.0;
 
-	for (const WireData& w : wires)
+	// Pin wire'ın gövdesi üzerindeyse (uç noktada ya da ara noktada, T-bağlantı) bağlı
+	for (int i = 0; i < pinCount; ++i)
 	{
-		if (w.points.size() < 2)
-			continue;
-
-		QList<int> touchedPins;
-		for (int i = 0; i < allPins.size(); ++i)
+		for (int j = 0; j < wires.size(); ++j)
 		{
-			for (const QPointF& wp : { w.points.first(), w.points.last() })
+			if (wires[j].points.size() < 2)
+				continue;
+			if (distanceToPolyline(allPins[i].scenePos, wires[j].points) <= tol)
+				unite(i, pinCount + j);
+		}
+	}
+
+	// Wire'lar: bir wire'ın uç noktası diğerinin gövdesine denk geliyorsa bağlı
+	for (int a = 0; a < wires.size(); ++a)
+	{
+		if (wires[a].points.size() < 2)
+			continue;
+		const QList<QPointF> ends = { wires[a].points.first(), wires[a].points.last() };
+		for (int bIdx = 0; bIdx < wires.size(); ++bIdx)
+		{
+			if (bIdx == a || wires[bIdx].points.size() < 2)
+				continue;
+			for (const QPointF& e : ends)
 			{
-				if (QLineF(allPins[i].scenePos, wp).length() <= tol)
+				if (distanceToPolyline(e, wires[bIdx].points) <= tol)
 				{
-					touchedPins.append(i);
+					unite(pinCount + a, pinCount + bIdx);
 					break;
 				}
 			}
 		}
+	}
 
-		for (int k = 1; k < touchedPins.size(); ++k)
-			unite(touchedPins[0], touchedPins[k]);
-
-		if (!touchedPins.isEmpty() && !w.name.trimmed().isEmpty())
-		{
-			int r = findRoot(touchedPins[0]);
-			rootNames[r] = w.name.trimmed();
-		}
+	QMap<int, QString> rootNames;
+	for (int j = 0; j < wires.size(); ++j)
+	{
+		const QString name = wires[j].name.trimmed();
+		if (!name.isEmpty())
+			rootNames[findRoot(pinCount + j)] = name;
 	}
 
 	QMap<int, QList<NetPinRef>> groups;
-	for (int i = 0; i < allPins.size(); ++i)
+	for (int i = 0; i < pinCount; ++i)
 		groups[findRoot(i)].append(allPins[i]);
 
 	QList<NetConnection> result;
@@ -198,6 +771,115 @@ static QList<NetConnection> buildSchematicNetlist(
 	return result;
 }
 
+// Footprint sahnesindeki pad'leri ve yolları (Track) kullanarak ratsnest çizgilerini yeniden üretir.
+// Aynı ağdaki iki pad, aralarında bir yol varsa bağlı sayılır ve ratsnest çizilmez.
+static int ratsnestFindRoot(QList<int>& parent, int x)
+{
+	while (parent[x] != x)
+	{
+		parent[x] = parent[parent[x]];
+		x = parent[x];
+	}
+	return x;
+}
+
+static void rebuildRatsnest(FootprintScene* footprintScene)
+{
+	if (!footprintScene)
+		return;
+
+	QList<QGraphicsItem*> oldLines;
+	QList<QGraphicsPathItem*> tracks;
+	QMap<QString, QList<QGraphicsItem*>> netPads;
+	for (QGraphicsItem* it : footprintScene->items())
+	{
+		if (!it)
+			continue;
+		const QString tag = it->data(0).toString();
+		if (tag == "Ratsnest")
+		{
+			oldLines.append(it);
+		}
+		else if (tag == "Pad")
+		{
+			const QString netName = it->data(2).toString();
+			if (!netName.isEmpty())
+				netPads[netName].append(it);
+		}
+		else if (tag == "Track")
+		{
+			if (auto* tr = qgraphicsitem_cast<QGraphicsPathItem*>(it))
+				tracks.append(tr);
+		}
+	}
+	for (QGraphicsItem* it : oldLines)
+	{
+		footprintScene->removeItem(it);
+		delete it;
+	}
+
+	QPen ratsnestPen(QColor("#ffd166"), 1.0, Qt::DashLine);
+	for (auto nit = netPads.constBegin(); nit != netPads.constEnd(); ++nit)
+	{
+		const QList<QGraphicsItem*>& pads = nit.value();
+		const int n = pads.size();
+
+		QList<QPointF> centers;
+		for (QGraphicsItem* pad : pads)
+			centers.append(pad->sceneBoundingRect().center());
+
+		QList<int> parent;
+		for (int i = 0; i < n; ++i)
+			parent.append(i);
+
+		for (QGraphicsPathItem* tr : tracks)
+		{
+			if (tr->data(2).toString() != nit.key())
+				continue;
+
+			const QPainterPath path = tr->path();
+			if (path.elementCount() < 2)
+				continue;
+
+			const QPainterPath::Element first = path.elementAt(0);
+			const QPainterPath::Element last = path.elementAt(path.elementCount() - 1);
+			const QPointF a(first.x, first.y);
+			const QPointF b(last.x, last.y);
+
+			int ia = -1;
+			int ib = -1;
+			for (int i = 0; i < n; ++i)
+			{
+				if (ia < 0 && QLineF(centers[i], a).length() <= 1.0)
+					ia = i;
+				if (ib < 0 && QLineF(centers[i], b).length() <= 1.0)
+					ib = i;
+			}
+			if (ia >= 0 && ib >= 0)
+			{
+				const int ra = ratsnestFindRoot(parent, ia);
+				const int rb = ratsnestFindRoot(parent, ib);
+				if (ra != rb)
+					parent[rb] = ra;
+			}
+		}
+
+		for (int i = 1; i < n; ++i)
+		{
+			const int ra = ratsnestFindRoot(parent, i - 1);
+			const int rb = ratsnestFindRoot(parent, i);
+			if (ra == rb)
+				continue;
+
+			auto* line = footprintScene->addLine(QLineF(centers[i - 1], centers[i]), ratsnestPen);
+			line->setData(0, "Ratsnest");
+			line->setData(1, nit.key());
+			line->setZValue(-1);
+			parent[rb] = ra;
+		}
+	}
+}
+
 static void syncSchematicToFootprintScene(
 	pcb_lite_scene* schematicScene,
 	FootprintScene* footprintScene,
@@ -205,6 +887,23 @@ static void syncSchematicToFootprintScene(
 {
 	if (!schematicScene || !footprintScene)
 		return;
+
+	QList<QGraphicsItem*> savedTracks;
+	for (QGraphicsItem* item : footprintScene->items())
+	{
+		if (item && item->data(0).toString() == "Track")
+		{
+			footprintScene->removeItem(item);
+			savedTracks.append(item);
+		}
+	}
+
+	QMap<QString, QPair<QPointF, qreal>> savedPlacement;
+	for (QGraphicsItem* item : footprintScene->items())
+	{
+		if (item && item->data(0).toString() == "FootprintComponent")
+			savedPlacement.insert(item->data(1).toString(), qMakePair(item->pos(), item->rotation()));
+	}
 
 	footprintScene->clear();
 
@@ -254,6 +953,11 @@ static void syncSchematicToFootprintScene(
 		const QPointF basePos(col * spacingX - 200.0, row * spacingY - 120.0);
 		group->setPos(basePos);
 		footprintScene->addItem(group);
+		if (const auto saved = savedPlacement.constFind(c.reference); saved != savedPlacement.constEnd())
+		{
+			group->setPos(saved.value().first);
+			group->setRotation(saved.value().second);
+		}
 
 		QList<FootprintPadData> pads;
 		if (libComp && !libComp->footprintPads.isEmpty())
@@ -303,6 +1007,9 @@ static void syncSchematicToFootprintScene(
 			QBrush padBrush(QColor("#d9534f"));
 
 			QString shape = pd.shapeType.trimmed().toLower();
+			const bool throughHoleSync = shape.endsWith("-tht");
+			if (throughHoleSync)
+				shape.chop(4);
 			if (shape.isEmpty())
 				shape = pd.isRound ? "round" : "rect";
 
@@ -338,6 +1045,16 @@ static void syncSchematicToFootprintScene(
 			padItem->setBrush(padBrush);
 			padItem->setRotation(pd.rotation);
 
+			if (throughHoleSync)
+			{
+				const qreal dd = qMin(pd.width, pd.height) * 0.45;
+				const QPointF cc = (shape == "octagon") ? QPointF(0.0, 0.0) : QPointF(pd.x, pd.y);
+				auto* drill = new QGraphicsEllipseItem(QRectF(cc.x() - dd * 0.5, cc.y() - dd * 0.5, dd, dd), padItem);
+				drill->setPen(QPen(QColor("#192d3e"), 1.0));
+				drill->setBrush(QBrush(QColor("#0f1720")));
+				drill->setZValue(2);
+			}
+
 			if (isThtComponent)
 			{
 				const qreal drillDiameter = qMin(pd.width, pd.height) * 0.45;
@@ -360,11 +1077,11 @@ static void syncSchematicToFootprintScene(
 			padItem->setData(0, "Pad");
 			padItem->setData(1, padNum);
 			padItem->setData(2, netName);
-			padItem->setData(3, shape);
+			padItem->setData(3, throughHoleSync ? shape + "-tht" : shape);
 
 			if (!netName.isEmpty())
 			{
-				netPadCenters[netName].append(basePos + QPointF(pd.x, pd.y));
+				netPadCenters[netName].append(group->mapToScene(QPointF(pd.x, pd.y)));
 			}
 
 			++padNum;
@@ -385,18 +1102,9 @@ static void syncSchematicToFootprintScene(
 		}
 	}
 
-	QPen ratsnestPen(QColor("#ffd166"), 1.0, Qt::DashLine);
-	for (auto it = netPadCenters.constBegin(); it != netPadCenters.constEnd(); ++it)
-	{
-		const QList<QPointF>& pts = it.value();
-		for (int i = 1; i < pts.size(); ++i)
-		{
-			auto* line = footprintScene->addLine(QLineF(pts[i - 1], pts[i]), ratsnestPen);
-			line->setData(0, "Ratsnest");
-			line->setData(1, it.key());
-			line->setZValue(-1);
-		}
-	}
+	for (QGraphicsItem* t : savedTracks)
+		footprintScene->addItem(t);
+	rebuildRatsnest(footprintScene);
 }
 
 static QList<ComponentLibrary> createBuiltInComponents()
@@ -943,7 +1651,10 @@ static void populateFootprintSceneFromPads(FootprintScene* scene, const QList<Fo
 
 		// Genişlik/yükseklik oranı ve bayraklara göre sekizgen/yuvarlak/dikdörtgen seçimi
 		//const bool isSquareLike = qAbs(pd.width - pd.height) < 0.5;
-		const QString shape = pd.shapeType.trimmed().toLower();
+		QString shape = pd.shapeType.trimmed().toLower();
+		const bool throughHole = shape.endsWith("-tht");
+		if (throughHole)
+			shape.chop(4);
 		if (shape == "octagon")
 		{
 			const qreal r = qMin(pd.width, pd.height) * 0.5;
@@ -974,6 +1685,16 @@ static void populateFootprintSceneFromPads(FootprintScene* scene, const QList<Fo
 		{
 			padItem->setRotation(pd.rotation);
 			padItem->setFlag(QGraphicsItem::ItemIsMovable, true);
+			if (throughHole)
+			{
+				const qreal dd = qMin(pd.width, pd.height) * 0.45;
+				const QPointF cc = (shape == "octagon") ? QPointF(0.0, 0.0) : QPointF(pd.x, pd.y);
+				auto* drill = new QGraphicsEllipseItem(QRectF(cc.x() - dd * 0.5, cc.y() - dd * 0.5, dd, dd), padItem);
+				drill->setPen(QPen(QColor("#192d3e"), 1.0));
+				drill->setBrush(QBrush(QColor("#0f1720")));
+				drill->setZValue(2);
+			}
+			padItem->setData(3, throughHole ? shape + "-tht" : shape);
 			padItem->setFlag(QGraphicsItem::ItemIsSelectable, true);
 			padItem->setData(0, "Pad");
 			padItem->setData(1, pd.isRound);
@@ -1106,6 +1827,15 @@ static void syncModelsTo3DViewport(QQuickWidget* threeDViewport, const QList<Mod
 	if (!threeDViewport)
 		return;
 
+	if (threeDViewport->status() == QQuickWidget::Loading)
+	{
+		QList<Model3DItemData> deferred = models;
+		QTimer::singleShot(50, threeDViewport, [threeDViewport, deferred]() {
+			syncModelsTo3DViewport(threeDViewport, deferred);
+			});
+		return;
+	}
+
 	QQuickItem* rootObj = threeDViewport->rootObject();
 	if (!rootObj)
 		return;
@@ -1130,7 +1860,769 @@ static void syncModelsTo3DViewport(QQuickWidget* threeDViewport, const QList<Mod
 	}
 
 	QMetaObject::invokeMethod(rootObj, "clearModels");
-	QMetaObject::invokeMethod(rootObj, "loadModels", Q_ARG(QVariant, modelList));
+	if (!modelList.isEmpty())
+		QMetaObject::invokeMethod(rootObj, "loadModels", Q_ARG(QVariant, modelList));
+}
+
+// =============================================================================
+// PROJE KAYDETME VE YAZDIRMA
+// =============================================================================
+
+// Yazdırma sırasında şemanın arka plan ızgarası çizilmesin (drawBackground okur)
+static bool s_printingScene = false;
+
+static QJsonArray pathElementsToJson(const QPainterPath& path)
+{
+	QJsonArray arr;
+	for (int i = 0; i < path.elementCount(); ++i)
+	{
+		const QPainterPath::Element el = path.elementAt(i);
+		QJsonObject o;
+		o["t"] = static_cast<int>(el.type);
+		o["x"] = el.x;
+		o["y"] = el.y;
+		arr.append(o);
+	}
+	return arr;
+}
+
+static QJsonObject pointToJson(const QPointF& p)
+{
+	QJsonObject o;
+	o["x"] = p.x();
+	o["y"] = p.y();
+	return o;
+}
+
+// Projeyi tek dosyaya (JSON) yazar: şematik yerleşim, wire'lar, footprint konumları, board, yollar ve serbest pad'ler
+static bool saveProjectFile(const QString& filePath, const QString& projectName,
+	pcb_lite_scene* schematicScene, FootprintScene* footprintScene)
+{
+	QJsonObject root;
+	root["project"] = projectName;
+	root["version"] = 1;
+	root["savedAt"] = QDateTime::currentDateTime().toString(Qt::ISODate);
+
+	// --- Şematik ---
+	QJsonArray comps;
+	QJsonArray wires;
+	if (schematicScene)
+	{
+		for (const PlacedComponentData& c : schematicScene->placedComponents())
+		{
+			if (!c.group)
+				continue;
+			QJsonObject o;
+			o["reference"] = c.reference;
+			o["componentId"] = c.componentId;
+			o["componentType"] = c.componentType;
+			o["name"] = c.name;
+			o["posX"] = c.group->pos().x();
+			o["posY"] = c.group->pos().y();
+			o["rotation"] = c.group->rotation();
+			o["showRef"] = c.showRef;
+			o["showName"] = c.showName;
+			o["fontFamily"] = c.fontFamily;
+			o["fontSize"] = c.fontSize;
+			o["fontBold"] = c.fontBold;
+			o["fontItalic"] = c.fontItalic;
+			o["refColor"] = c.refColor.name(QColor::HexArgb);
+			o["nameColor"] = c.nameColor.name(QColor::HexArgb);
+			comps.append(o);
+		}
+		for (const WireData& w : schematicScene->wires())
+		{
+			QJsonObject o;
+			o["name"] = w.name;
+			o["showName"] = w.showName;
+			o["fontSize"] = w.fontSize;
+			o["color"] = w.color.name(QColor::HexArgb);
+			QJsonArray pts;
+			for (const QPointF& pt : w.points)
+				pts.append(pointToJson(pt));
+			o["points"] = pts;
+			wires.append(o);
+		}
+	}
+	QJsonObject schem;
+	schem["components"] = comps;
+	schem["wires"] = wires;
+	root["schematic"] = schem;
+
+	// --- Footprint ---
+	QJsonArray placements;
+	QJsonArray boards;
+	QJsonArray tracks;
+	QJsonArray pads;
+	if (footprintScene)
+	{
+		for (QGraphicsItem* it : footprintScene->items())
+		{
+			if (!it)
+				continue;
+			const QString tag = it->data(0).toString();
+
+			if (tag == "FootprintComponent")
+			{
+				QJsonObject o;
+				o["reference"] = it->data(1).toString();
+				o["posX"] = it->pos().x();
+				o["posY"] = it->pos().y();
+				o["rotation"] = it->rotation();
+				placements.append(o);
+			}
+			else if (tag == "BoardOutline" && (it->flags() & QGraphicsItem::ItemIsSelectable))
+			{
+				QJsonObject o;
+				o["posX"] = it->pos().x();
+				o["posY"] = it->pos().y();
+				o["rotation"] = it->rotation();
+				if (auto* r = qgraphicsitem_cast<QGraphicsRectItem*>(it))
+				{
+					o["kind"] = "rect";
+					o["x"] = r->rect().x(); o["y"] = r->rect().y();
+					o["w"] = r->rect().width(); o["h"] = r->rect().height();
+				}
+				else if (auto* e = qgraphicsitem_cast<QGraphicsEllipseItem*>(it))
+				{
+					o["kind"] = "ellipse";
+					o["x"] = e->rect().x(); o["y"] = e->rect().y();
+					o["w"] = e->rect().width(); o["h"] = e->rect().height();
+				}
+				else if (auto* pg = qgraphicsitem_cast<QGraphicsPolygonItem*>(it))
+				{
+					o["kind"] = "polygon";
+					QJsonArray pts;
+					for (const QPointF& pt : pg->polygon())
+						pts.append(pointToJson(pt));
+					o["points"] = pts;
+				}
+				else if (auto* ln = qgraphicsitem_cast<QGraphicsLineItem*>(it))
+				{
+					o["kind"] = "line";
+					o["x1"] = ln->line().x1(); o["y1"] = ln->line().y1();
+					o["x2"] = ln->line().x2(); o["y2"] = ln->line().y2();
+				}
+				else if (auto* pa = qgraphicsitem_cast<QGraphicsPathItem*>(it))
+				{
+					o["kind"] = "path";
+					o["elements"] = pathElementsToJson(pa->path());
+				}
+				else
+				{
+					continue;
+				}
+				boards.append(o);
+			}
+			else if (tag == "Track")
+			{
+				auto* pathItem = qgraphicsitem_cast<QGraphicsPathItem*>(it);
+				if (!pathItem)
+					continue;
+				QJsonObject o;
+				o["net"] = it->data(2).toString();
+				o["width"] = pathItem->pen().widthF();
+				o["elements"] = pathElementsToJson(pathItem->path());
+				tracks.append(o);
+			}
+			else if (tag == "Pad" && it->parentItem() == nullptr)
+			{
+				const QRectF r = it->boundingRect();
+				const QPointF c = it->mapToScene(r.center());
+				QJsonObject o;
+				o["x"] = c.x();
+				o["y"] = c.y();
+				o["w"] = r.width();
+				o["h"] = r.height();
+				o["rotation"] = it->rotation();
+				o["shape"] = it->data(3).toString();
+				o["net"] = it->data(2).toString();
+				pads.append(o);
+			}
+		}
+	}
+	QJsonObject fp;
+	fp["placements"] = placements;
+	fp["boards"] = boards;
+	fp["tracks"] = tracks;
+	fp["pads"] = pads;
+	root["footprint"] = fp;
+
+	QFile file(filePath);
+	if (!file.open(QIODevice::WriteOnly))
+		return false;
+	file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+	return true;
+}
+
+// Yazdırma için: ekranda açık renkli öğeleri siyaha, çok koyu dolguları açık griye çevirir (geri alma listesi döner)
+static void makePaperColors(QGraphicsScene* scene, QList<std::function<void()>>& restore)
+{
+	const QList<QGraphicsItem*> all = scene->items();
+	for (QGraphicsItem* it : all)
+	{
+		if (auto* sh = dynamic_cast<QAbstractGraphicsShapeItem*>(it))
+		{
+			const QPen oldPen = sh->pen();
+			const QBrush oldBrush = sh->brush();
+			QPen np = oldPen;
+			if (oldPen.style() != Qt::NoPen && oldPen.color().lightness() > 100)
+				np.setColor(Qt::black);
+			QBrush nb = oldBrush;
+			if (oldBrush.style() != Qt::NoBrush)
+			{
+				const int l = oldBrush.color().lightness();
+				if (l < 60)
+					nb = QBrush(QColor(225, 225, 225));
+				else if (l > 180)
+					nb = QBrush(Qt::black);
+			}
+			sh->setPen(np);
+			sh->setBrush(nb);
+			restore.append([sh, oldPen, oldBrush]() { sh->setPen(oldPen); sh->setBrush(oldBrush); });
+		}
+		else if (auto* ln = dynamic_cast<QGraphicsLineItem*>(it))
+		{
+			const QPen oldPen = ln->pen();
+			QPen np = oldPen;
+			if (oldPen.color().lightness() > 100)
+				np.setColor(Qt::black);
+			ln->setPen(np);
+			restore.append([ln, oldPen]() { ln->setPen(oldPen); });
+		}
+		else if (auto* st = dynamic_cast<QGraphicsSimpleTextItem*>(it))
+		{
+			const QBrush oldBrush = st->brush();
+			if (oldBrush.color().lightness() > 100)
+				st->setBrush(QBrush(Qt::black));
+			restore.append([st, oldBrush]() { st->setBrush(oldBrush); });
+		}
+		else if (auto* tx = dynamic_cast<QGraphicsTextItem*>(it))
+		{
+			const QColor oldColor = tx->defaultTextColor();
+			if (oldColor.lightness() > 100)
+				tx->setDefaultTextColor(Qt::black);
+			restore.append([tx, oldColor]() { tx->setDefaultTextColor(oldColor); });
+		}
+	}
+}
+
+// Proje bilgileri: antet ve revizyon tablosunda kullanılır
+struct ProjectInfo
+{
+	QString projectName;
+	QString drawnBy;
+	QString approvedBy;
+	QString scale;
+	QString revision;
+	QString revDescription;
+	QString date;
+};
+
+// Yazdırma, PDF ve önizleme için bir sayfanın kaynağı: sahne veya 3D görüntüsü
+struct ProjectSheetSource
+{
+	QString title;
+	QGraphicsScene* scene = nullptr;
+	QImage image;
+};
+
+// Tek bir A3 yatay pafta sayfasını verilen painter'a çizer (yazıcı, PDF ve önizleme için ortak)
+static void paintProjectSheet(QPainter& painter, const ProjectInfo& info,
+	const ProjectSheetSource& src, int index, int count)
+{
+	const QPaintDevice* device = painter.device();
+	const qreal pxPerMm = device->logicalDpiX() / 25.4;
+	const QRectF pageArea(0, 0, device->width(), device->height());
+
+	// Pafta yapısı: dış çerçeve, bölge şeridi, iç çerçeve, antet ve revizyon tablosu
+	const QRectF outer = pageArea.adjusted(10 * pxPerMm, 10 * pxPerMm, -10 * pxPerMm, -10 * pxPerMm);
+	const QRectF inner = outer.adjusted(6 * pxPerMm, 6 * pxPerMm, -6 * pxPerMm, -6 * pxPerMm);
+	const qreal tbW = 180.0 * pxPerMm;
+	const qreal tbH = 40.0 * pxPerMm;
+	const qreal revH = 22.0 * pxPerMm;
+	const QRectF titleBlock(inner.right() - tbW, inner.bottom() - tbH, tbW, tbH);
+	const QRectF revBlock(titleBlock.left(), titleBlock.top() - revH, tbW, revH);
+	const QRectF drawArea(inner.left(), inner.top(), inner.width(), revBlock.top() - inner.top());
+
+	auto drawCell = [&](const QRectF& r, const QString& label, const QString& value, qreal valuePt, bool bold) {
+		painter.setPen(QPen(Qt::black, 0.15 * pxPerMm));
+		painter.setBrush(Qt::NoBrush);
+		painter.drawRect(r);
+		QFont lf("Arial");
+		lf.setPointSizeF(5.5);
+		painter.setFont(lf);
+		painter.drawText(r.adjusted(1.5 * pxPerMm, 1.0 * pxPerMm, -1.5 * pxPerMm, 0), Qt::AlignLeft | Qt::AlignTop, label);
+		QFont vf("Arial");
+		vf.setPointSizeF(valuePt);
+		vf.setBold(bold);
+		painter.setFont(vf);
+		painter.drawText(r.adjusted(1.5 * pxPerMm, 0, -1.5 * pxPerMm, -1.0 * pxPerMm), Qt::AlignLeft | Qt::AlignBottom, value);
+		};
+
+	painter.setPen(QPen(Qt::black, 0.25 * pxPerMm));
+	painter.setBrush(Qt::NoBrush);
+	painter.drawRect(outer);
+	painter.drawRect(inner);
+
+	// Bölge işaretleri: üst/alt şeritte 1-8, sol/sağ şeritte A-F
+	const int cols = 8;
+	const int rows = 6;
+	const qreal stripW = 6.0 * pxPerMm;
+	QFont zf("Arial");
+	zf.setPointSizeF(6.0);
+	painter.setFont(zf);
+	for (int c = 0; c < cols; ++c)
+	{
+		const qreal x0 = inner.left() + c * inner.width() / cols;
+		const qreal x1 = inner.left() + (c + 1) * inner.width() / cols;
+		painter.drawText(QRectF(x0, outer.top(), x1 - x0, stripW), Qt::AlignCenter, QString::number(c + 1));
+		painter.drawText(QRectF(x0, inner.bottom(), x1 - x0, stripW), Qt::AlignCenter, QString::number(c + 1));
+		painter.drawLine(QPointF(x0, outer.top()), QPointF(x0, inner.top()));
+		painter.drawLine(QPointF(x0, inner.bottom()), QPointF(x0, outer.bottom()));
+	}
+	for (int r = 0; r < rows; ++r)
+	{
+		const qreal y0 = inner.top() + r * inner.height() / rows;
+		const qreal y1 = inner.top() + (r + 1) * inner.height() / rows;
+		const QString letter = QString(QChar('A' + r));
+		painter.drawText(QRectF(outer.left(), y0, stripW, y1 - y0), Qt::AlignCenter, letter);
+		painter.drawText(QRectF(inner.right(), y0, stripW, y1 - y0), Qt::AlignCenter, letter);
+		painter.drawLine(QPointF(outer.left(), y0), QPointF(inner.left(), y0));
+		painter.drawLine(QPointF(inner.right(), y0), QPointF(outer.right(), y0));
+	}
+
+	// Çizim alanı
+	const QRectF target = drawArea.adjusted(4 * pxPerMm, 4 * pxPerMm, -4 * pxPerMm, -4 * pxPerMm);
+	if (src.scene)
+	{
+		QRectF srcRect = src.scene->itemsBoundingRect();
+		srcRect = srcRect.isEmpty() ? QRectF(-200, -150, 400, 300) : srcRect.adjusted(-20, -20, 20, 20);
+
+		const QList<QGraphicsItem*> selected = src.scene->selectedItems();
+		src.scene->clearSelection();
+		QList<std::function<void()>> restore;
+		makePaperColors(src.scene, restore);
+
+		s_printingScene = true;
+		src.scene->render(&painter, target, srcRect, Qt::KeepAspectRatio);
+		s_printingScene = false;
+
+		for (const auto& undo : restore)
+			undo();
+		for (QGraphicsItem* it : selected)
+			it->setSelected(true);
+	}
+	else if (!src.image.isNull())
+	{
+		QRectF dst(QPointF(0, 0), QSizeF(src.image.size()).scaled(target.size(), Qt::KeepAspectRatio));
+		dst.moveCenter(target.center());
+		painter.drawImage(dst, src.image);
+	}
+	else
+	{
+		painter.setPen(QColor(120, 120, 120));
+		QFont mf("Arial");
+		mf.setPointSizeF(10);
+		painter.setFont(mf);
+		painter.drawText(target, Qt::AlignCenter, "3D view not captured. Open the 3D mode and try again.");
+	}
+
+	// Antet (proje ve sayfa bilgileri)
+	drawCell(QRectF(titleBlock.left(), titleBlock.top(), tbW, tbH * 0.4), "PROJECT", info.projectName, 14, true);
+	const qreal r2y = titleBlock.top() + tbH * 0.4;
+	const qreal r2h = tbH * 0.3;
+	drawCell(QRectF(titleBlock.left(), r2y, tbW / 3, r2h), "DOCUMENT", src.title, 9, true);
+	drawCell(QRectF(titleBlock.left() + tbW / 3, r2y, tbW / 3, r2h), "DATE", info.date, 9, false);
+	drawCell(QRectF(titleBlock.left() + 2 * tbW / 3, r2y, tbW / 3, r2h), "SCALE", info.scale, 9, false);
+	const qreal r3y = r2y + r2h;
+	const qreal r3h = tbH * 0.3;
+	drawCell(QRectF(titleBlock.left(), r3y, tbW / 3, r3h), "DRAWN BY", info.drawnBy, 9, false);
+	drawCell(QRectF(titleBlock.left() + tbW / 3, r3y, tbW / 3, r3h), "APPROVED BY", info.approvedBy, 9, false);
+	drawCell(QRectF(titleBlock.left() + 2 * tbW / 3, r3y, tbW / 3, r3h), "SHEET",
+		QString("%1 / %2").arg(index + 1).arg(count), 9, true);
+
+	// Revizyon tablosu
+	const QStringList revHeaders = { "REV", "DATE", "DESCRIPTION", "APPROVED" };
+	const QStringList revValues = { info.revision, info.date, info.revDescription, info.approvedBy };
+	const qreal revFractions[] = { 0.10, 0.20, 0.50, 0.20 };
+	const qreal revRowH = revH / 2.0;
+	qreal rx = revBlock.left();
+	for (int c = 0; c < 4; ++c)
+	{
+		const qreal cw = tbW * revFractions[c];
+		drawCell(QRectF(rx, revBlock.top(), cw, revRowH), revHeaders[c], "", 6, false);
+		drawCell(QRectF(rx, revBlock.top() + revRowH, cw, revRowH), "", revValues[c], 8, false);
+		rx += cw;
+	}
+}
+
+static QList<ProjectSheetSource> buildProjectSheets(QGraphicsScene* schematic, QGraphicsScene* footprint, const QImage& threeD)
+{
+	ProjectSheetSource schem;
+	schem.title = "Schematic";
+	schem.scene = schematic;
+
+	ProjectSheetSource fp;
+	fp.title = "Footprint & Board";
+	fp.scene = footprint;
+
+	ProjectSheetSource view3d;
+	view3d.title = "3D View";
+	view3d.image = threeD;
+
+	QList<ProjectSheetSource> sheets;
+	sheets.append(schem);
+	sheets.append(fp);
+	sheets.append(view3d);
+	return sheets;
+}
+
+// Yazdırılacak sayfalar: 3D görüntüsü alınamadıysa 3D sayfası basılmaz
+static QList<ProjectSheetSource> printableSheets(const QList<ProjectSheetSource>& all)
+{
+	QList<ProjectSheetSource> out;
+	for (const ProjectSheetSource& s : all)
+	{
+		if (s.scene || !s.image.isNull())
+			out.append(s);
+	}
+	return out;
+}
+
+static void printProjectSheets(QWidget* parent, const ProjectInfo& info, const QList<ProjectSheetSource>& sheets)
+{
+	QPrinter printer(QPrinter::HighResolution);
+	printer.setPageSize(QPageSize(QPageSize::A3));
+	printer.setPageOrientation(QPageLayout::Landscape);
+
+	QPrintDialog dialog(&printer, parent);
+	dialog.setWindowTitle("Print Project");
+	if (dialog.exec() != QDialog::Accepted)
+		return;
+
+	QPainter painter(&printer);
+	if (!painter.isActive())
+		return;
+
+	for (int i = 0; i < sheets.size(); ++i)
+	{
+		if (i > 0)
+			printer.newPage();
+		paintProjectSheet(painter, info, sheets[i], i, sheets.size());
+	}
+	painter.end();
+}
+
+static bool saveProjectPdf(const QString& filePath, const ProjectInfo& info, const QList<ProjectSheetSource>& sheets)
+{
+	QPdfWriter writer(filePath);
+	writer.setResolution(300);
+	writer.setPageSize(QPageSize(QPageSize::A3));
+	writer.setPageOrientation(QPageLayout::Landscape);
+
+	QPainter painter(&writer);
+	if (!painter.isActive())
+		return false;
+
+	for (int i = 0; i < sheets.size(); ++i)
+	{
+		if (i > 0)
+			writer.newPage();
+		paintProjectSheet(painter, info, sheets[i], i, sheets.size());
+	}
+	painter.end();
+	return true;
+}
+
+// Önizleme: sayfa, verilen genişliğe göre (A3 oranında) doğrudan o çözünürlükte çizilir
+static QImage renderProjectSheetPreview(const ProjectInfo& info, const ProjectSheetSource& src, int index, int count, int pixelWidth)
+{
+	const int w = pixelWidth;
+	const int h = qRound(w * 297.0 / 420.0);
+	QImage img(w, h, QImage::Format_RGB32);
+	const int dotsPerMeter = qRound(w / 420.0 * 1000.0);
+	img.setDotsPerMeterX(dotsPerMeter);
+	img.setDotsPerMeterY(dotsPerMeter);
+	img.fill(Qt::white);
+
+	QPainter painter(&img);
+	paintProjectSheet(painter, info, src, index, count);
+	painter.end();
+	return img;
+}
+
+// Önizleme alanı: boyut değişince yeniden çizilmesi için bildirim verir
+class ProjectPreviewScroll : public QScrollArea
+{
+public:
+	std::function<void()> onResized;
+
+protected:
+	void resizeEvent(QResizeEvent* event) override
+	{
+		QScrollArea::resizeEvent(event);
+		if (onResized)
+			onResized();
+	}
+};
+
+// Print Project: ön izleme penceresi (proje bilgileri, Schematic / Footprint / 3D sekmeleri),
+// PDF Format işaretliyse PDF kaydedilir, işaretli değilse yazıcı penceresi açılır
+static void showProjectPreview(QWidget* parent, const QString& projectName, const QString& projectPath,
+	QGraphicsScene* schematic, QGraphicsScene* footprint, QQuickWidget* threeD)
+{
+	const QImage threeDImage = threeD ? threeD->grabFramebuffer() : QImage();
+	const QList<ProjectSheetSource> sheets = buildProjectSheets(schematic, footprint, threeDImage);
+
+	ProjectInfo info;
+	info.projectName = projectName;
+	info.scale = "NTS";
+	info.revision = "A";
+	info.revDescription = "Initial release";
+	info.date = QDateTime::currentDateTime().toString("dd.MM.yyyy");
+
+	QDialog dlg(parent);
+	dlg.setWindowTitle("Print Preview");
+	dlg.resize(1150, 800);
+
+	// Sol panel: proje bilgileri
+	QGroupBox* infoBox = new QGroupBox("Project Information", &dlg);
+	infoBox->setMaximumWidth(300);
+	QFormLayout* form = new QFormLayout(infoBox);
+	QLineEdit* nameEdit = new QLineEdit(info.projectName, infoBox);
+	QLineEdit* drawnEdit = new QLineEdit(infoBox);
+	QLineEdit* approvedEdit = new QLineEdit(infoBox);
+	QLineEdit* scaleEdit = new QLineEdit(info.scale, infoBox);
+	QLineEdit* revEdit = new QLineEdit(info.revision, infoBox);
+	QLineEdit* revDescEdit = new QLineEdit(info.revDescription, infoBox);
+	QLineEdit* dateEdit = new QLineEdit(info.date, infoBox);
+	drawnEdit->setPlaceholderText("e.g. Alperen");
+	approvedEdit->setPlaceholderText("e.g. Supervisor");
+	form->addRow("Project Name:", nameEdit);
+	form->addRow("Drawn By:", drawnEdit);
+	form->addRow("Approved By:", approvedEdit);
+	form->addRow("Scale:", scaleEdit);
+	form->addRow("Revision:", revEdit);
+	form->addRow("Rev. Description:", revDescEdit);
+	form->addRow("Date:", dateEdit);
+	QVBoxLayout* infoLayout = new QVBoxLayout();
+	infoLayout->addWidget(infoBox);
+	infoLayout->addStretch();
+
+	// Sağ taraf: sekmeler ve önizleme
+	QTabBar* tabs = new QTabBar(&dlg);
+	tabs->addTab("Schematic");
+	tabs->addTab("Footprint");
+	tabs->addTab("3D");
+
+	ProjectPreviewScroll* scroll = new ProjectPreviewScroll();
+	scroll->setAlignment(Qt::AlignCenter);
+	scroll->setStyleSheet("background-color: #2b2b2b;");
+	scroll->setMinimumSize(640, 480);
+	QLabel* previewLabel = new QLabel();
+	previewLabel->setAlignment(Qt::AlignCenter);
+	scroll->setWidget(previewLabel);
+
+	QVBoxLayout* rightLayout = new QVBoxLayout();
+	rightLayout->addWidget(tabs);
+	rightLayout->addWidget(scroll, 1);
+
+	QHBoxLayout* middle = new QHBoxLayout();
+	middle->addLayout(infoLayout);
+	middle->addLayout(rightLayout, 1);
+
+	QCheckBox* pdfCheck = new QCheckBox("PDF Format", &dlg);
+	QPushButton* printButton = new QPushButton("Print", &dlg);
+	printButton->setMinimumSize(160, 44);
+
+	QHBoxLayout* bottom = new QHBoxLayout();
+	bottom->addWidget(pdfCheck);
+	bottom->addStretch();
+	bottom->addWidget(printButton);
+
+	QVBoxLayout* layout = new QVBoxLayout(&dlg);
+	layout->addLayout(middle, 1);
+	layout->addLayout(bottom);
+
+	int current = 0;
+	auto syncInfo = [&]() {
+		info.projectName = nameEdit->text().trimmed();
+		info.drawnBy = drawnEdit->text().trimmed();
+		info.approvedBy = approvedEdit->text().trimmed();
+		info.scale = scaleEdit->text().trimmed();
+		info.revision = revEdit->text().trimmed();
+		info.revDescription = revDescEdit->text().trimmed();
+		info.date = dateEdit->text().trimmed();
+		};
+
+	// Sayfa, önizleme alanına sığacak şekilde (A3 oranında) çizilir
+	auto refreshPreview = [&]() {
+		const int viewW = scroll->viewport()->width() - 4;
+		const int viewH = scroll->viewport()->height() - 4;
+		if (viewW < 50 || viewH < 50)
+			return;
+		const int pixW = qMin(viewW, qRound(viewH * 420.0 / 297.0));
+		const QImage img = renderProjectSheetPreview(info, sheets[current], current, sheets.size(), pixW);
+		const QPixmap pix = QPixmap::fromImage(img);
+		previewLabel->setPixmap(pix);
+		previewLabel->resize(pix.size());
+		};
+
+	scroll->onResized = [&]() { refreshPreview(); };
+
+	QObject::connect(tabs, &QTabBar::currentChanged, &dlg, [&](int idx) {
+		current = idx;
+		refreshPreview();
+		});
+
+	auto watchEdit = [&](QLineEdit* edit) {
+		QObject::connect(edit, &QLineEdit::textChanged, &dlg, [&](const QString&) {
+			syncInfo();
+			refreshPreview();
+			});
+		};
+	watchEdit(nameEdit);
+	watchEdit(drawnEdit);
+	watchEdit(approvedEdit);
+	watchEdit(scaleEdit);
+	watchEdit(revEdit);
+	watchEdit(revDescEdit);
+	watchEdit(dateEdit);
+
+	QObject::connect(printButton, &QPushButton::clicked, &dlg, [&]() {
+		const QList<ProjectSheetSource> toPrint = printableSheets(sheets);
+		if (toPrint.isEmpty())
+			return;
+
+		if (pdfCheck->isChecked())
+		{
+			const QString suggested = projectPath + "/" + info.projectName + ".pdf";
+			QString filePath = QFileDialog::getSaveFileName(&dlg, "Save PDF", suggested, "PDF Files (*.pdf)");
+			if (filePath.isEmpty())
+				return;
+			if (!filePath.endsWith(".pdf", Qt::CaseInsensitive))
+				filePath += ".pdf";
+
+			if (saveProjectPdf(filePath, info, toPrint))
+				QMessageBox::information(&dlg, "Save PDF", "PDF saved: " + filePath);
+			else
+				QMessageBox::warning(&dlg, "Save PDF", "The PDF could not be saved.");
+		}
+		else
+		{
+			printProjectSheets(&dlg, info, toPrint);
+		}
+		});
+
+	tabs->setCurrentIndex(0);
+	syncInfo();
+	refreshPreview();
+	dlg.exec();
+}
+
+// =============================================================================
+// PROJE AÇMA YARDIMCILARI
+// =============================================================================
+
+// JSON'daki path elemanlarından QPainterPath üretir (Save Project ile birebir)
+static QPainterPath pathFromJsonElements(const QJsonArray& elems)
+{
+	QPainterPath path;
+	int i = 0;
+	while (i < elems.size())
+	{
+		const QJsonObject eo = elems[i].toObject();
+		const int t = eo.value("t").toInt();
+		const qreal x = eo.value("x").toDouble();
+		const qreal y = eo.value("y").toDouble();
+		if (t == QPainterPath::MoveToElement)
+		{
+			path.moveTo(x, y);
+			++i;
+		}
+		else if (t == QPainterPath::LineToElement)
+		{
+			path.lineTo(x, y);
+			++i;
+		}
+		else if (t == QPainterPath::CurveToElement && i + 2 < elems.size())
+		{
+			const QJsonObject c1 = elems[i + 1].toObject();
+			const QJsonObject c2 = elems[i + 2].toObject();
+			path.cubicTo(x, y,
+				c1.value("x").toDouble(), c1.value("y").toDouble(),
+				c2.value("x").toDouble(), c2.value("y").toDouble());
+			i += 3;
+		}
+		else
+		{
+			++i;
+		}
+	}
+	return path;
+}
+
+void pcb_lite_scene::restorePlacedComponent(const ComponentLibrary& comp, const QJsonArray& symbolData,
+	const PlacedComponentData& saved, const QPointF& pos, qreal rotation)
+{
+	QGraphicsSimpleTextItem* refLabel = nullptr;
+	QGraphicsSimpleTextItem* nameLabel = nullptr;
+	QGraphicsItemGroup* group = buildComponentGraphics(comp, symbolData, saved.reference, false, &refLabel, &nameLabel);
+
+	addItem(group);
+	group->setPos(pos);
+	group->setRotation(rotation);
+
+	if (refLabel)
+	{
+		addItem(refLabel);
+		refLabel->setPos(pos + refLabel->pos());
+	}
+	if (nameLabel)
+	{
+		addItem(nameLabel);
+		nameLabel->setPos(pos + nameLabel->pos());
+	}
+
+	PlacedComponentData placed = saved;
+	placed.group = group;
+	placed.refLabel = refLabel;
+	placed.nameLabel = nameLabel;
+	m_placedComponents.append(placed);
+	applyComponentLabelStyle(m_placedComponents.last());
+
+	// Referans sayacı: sonradan yerleştirilen komponent, açılan projedeki numarayı tekrar almasın
+	const QString ref = saved.reference;
+	int digitStart = ref.size();
+	while (digitStart > 0 && ref[digitStart - 1].isDigit())
+		--digitStart;
+	if (digitStart < ref.size())
+	{
+		const QString prefix = ref.left(digitStart);
+		const int num = ref.mid(digitStart).toInt();
+		m_refCounters[prefix] = qMax(m_refCounters.value(prefix, 0), num);
+	}
+}
+
+void pcb_lite_scene::restoreWire(const WireData& saved)
+{
+	if (saved.points.size() < 2)
+		return;
+
+	WireData w;
+	w.points = saved.points;
+	w.name = saved.name;
+	w.showName = saved.showName;
+	w.fontSize = saved.fontSize;
+	w.color = saved.color;
+
+	QPen pen(w.color, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+	w.item = addPath(buildPathFromPoints(w.points), pen);
+	w.item->setFlag(QGraphicsItem::ItemIsSelectable, true);
+	w.item->setData(0, "Wire");
+	m_wires.append(w);
+	applyWireStyle(m_wires.last());
 }
 
 pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
@@ -1152,6 +2644,9 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 	QMenu* helpMenu = menu->addMenu("Help");
 
 	QAction* actionNewFile = fileMenu->addAction("New Project");
+	QAction* actionOpenProject = fileMenu->addAction("Open Project");
+	QAction* actionSaveProject = fileMenu->addAction("Save Project");
+	QAction* actionPrintProject = fileMenu->addAction("Print Project");
 	QAction* createLibraryAction = componentsMenu->addAction("Create Library");
 
 	auto openLibraryEditorDialog = [this](int initialEditIndex)
@@ -1264,10 +2759,16 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 			footprintPadButton->setPopupMode(QToolButton::InstantPopup);
 
 			QMenu* padMenu = new QMenu(footprintPadButton);
-			QAction* roundPadAction = padMenu->addAction("Round");
-			QAction* rectangularPadAction = padMenu->addAction("Rectangular");
-			QAction* octagonalPadAction = padMenu->addAction("Octagonal");
-			QAction* roundedRectPadAction = padMenu->addAction("Rounded Rectangle");
+			QMenu* smdPadMenu = padMenu->addMenu("SMD");
+			QAction* roundPadAction = smdPadMenu->addAction("Round");
+			QAction* rectangularPadAction = smdPadMenu->addAction("Rectangular");
+			QAction* octagonalPadAction = smdPadMenu->addAction("Octagonal");
+			QAction* roundedRectPadAction = smdPadMenu->addAction("Rounded Rectangle");
+			QMenu* thtPadMenu = padMenu->addMenu("THT");
+			QAction* roundThtPadAction = thtPadMenu->addAction("Round");
+			QAction* rectangularThtPadAction = thtPadMenu->addAction("Rectangular");
+			QAction* octagonalThtPadAction = thtPadMenu->addAction("Octagonal");
+			QAction* roundedRectThtPadAction = thtPadMenu->addAction("Rounded Rectangle");
 
 			footprintPadButton->setMenu(padMenu);
 			footprintToolBar->addWidget(footprintPadButton);
@@ -1599,24 +3100,56 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 			connect(roundPadAction, &QAction::triggered, &dialog, [footprintScene, footprintPadButton]() {
 				footprintPadButton->setText("Pad (Round)");
 				footprintScene->setPadShape(PadShape::Round);
+				footprintScene->setPadThroughHole(false);
 				footprintScene->setFootprintDrawingTool(footprintDrawingTool::Pad);
 				});
 
 			connect(rectangularPadAction, &QAction::triggered, &dialog, [footprintScene, footprintPadButton]() {
 				footprintPadButton->setText("Pad (Rectangular)");
 				footprintScene->setPadShape(PadShape::Rectangular);
+				footprintScene->setPadThroughHole(false);
 				footprintScene->setFootprintDrawingTool(footprintDrawingTool::Pad);
 				});
 
 			connect(octagonalPadAction, &QAction::triggered, &dialog, [footprintScene, footprintPadButton]() {
 				footprintPadButton->setText("Pad (Octagonal)");
 				footprintScene->setPadShape(PadShape::Octagonal);
+				footprintScene->setPadThroughHole(false);
 				footprintScene->setFootprintDrawingTool(footprintDrawingTool::Pad);
 				});
 
 			connect(roundedRectPadAction, &QAction::triggered, &dialog, [footprintScene, footprintPadButton]() {
 				footprintPadButton->setText("Pad (Rounded Rect)");
 				footprintScene->setPadShape(PadShape::RoundedRectangle);
+				footprintScene->setPadThroughHole(false);
+				footprintScene->setFootprintDrawingTool(footprintDrawingTool::Pad);
+				});
+
+			connect(roundThtPadAction, &QAction::triggered, &dialog, [footprintScene, footprintPadButton]() {
+				footprintPadButton->setText("Pad (THT Round)");
+				footprintScene->setPadShape(PadShape::Round);
+				footprintScene->setPadThroughHole(true);
+				footprintScene->setFootprintDrawingTool(footprintDrawingTool::Pad);
+				});
+
+			connect(rectangularThtPadAction, &QAction::triggered, &dialog, [footprintScene, footprintPadButton]() {
+				footprintPadButton->setText("Pad (THT Rectangular)");
+				footprintScene->setPadShape(PadShape::Rectangular);
+				footprintScene->setPadThroughHole(true);
+				footprintScene->setFootprintDrawingTool(footprintDrawingTool::Pad);
+				});
+
+			connect(octagonalThtPadAction, &QAction::triggered, &dialog, [footprintScene, footprintPadButton]() {
+				footprintPadButton->setText("Pad (THT Octagonal)");
+				footprintScene->setPadShape(PadShape::Octagonal);
+				footprintScene->setPadThroughHole(true);
+				footprintScene->setFootprintDrawingTool(footprintDrawingTool::Pad);
+				});
+
+			connect(roundedRectThtPadAction, &QAction::triggered, &dialog, [footprintScene, footprintPadButton]() {
+				footprintPadButton->setText("Pad (THT Rounded Rect)");
+				footprintScene->setPadShape(PadShape::RoundedRectangle);
+				footprintScene->setPadThroughHole(true);
 				footprintScene->setFootprintDrawingTool(footprintDrawingTool::Pad);
 				});
 
@@ -1665,7 +3198,7 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 				drawingTabWidget,
 				&QTabWidget::currentChanged,
 				&dialog,
-				[drawingTabWidget, footprintTab, threeDTab, footprintScene, footprintView, threeDViewport]() {
+				[drawingTabWidget, footprintTab, threeDTab, footprintScene, footprintView, threeDViewport, componentLibraryListWidget, &workingComponents, this]() {
 					QWidget* current = drawingTabWidget->currentWidget();
 
 					if (current == footprintTab)
@@ -1721,6 +3254,28 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 					{
 						QMetaObject::invokeMethod(rootObj, "syncFootprintPads", Q_ARG(QVariant, padsList));
 					}
+
+					const int curIdx = componentLibraryListWidget->currentRow();
+					if (curIdx >= 0 && curIdx < workingComponents.size())
+					{
+						ComponentLibrary& comp = workingComponents[curIdx];
+						if (comp.models3D.isEmpty())
+						{
+							for (const ComponentLibrary& saved : m_savedComponents)
+							{
+								const bool sameId = !saved.id.isEmpty() && saved.id == comp.id;
+								const bool sameName = !saved.name.isEmpty() &&
+									saved.name.compare(comp.name, Qt::CaseInsensitive) == 0;
+								if ((sameId || sameName) && !saved.models3D.isEmpty())
+								{
+									comp.models3D = saved.models3D;
+									break;
+								}
+							}
+						}
+
+						syncModelsTo3DViewport(threeDViewport, comp.models3D);
+					}
 				}
 			);
 
@@ -1730,9 +3285,9 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 
 				ComponentLibrary& comp = workingComponents[index];
 
-				QString typedName = componentNameLineEdit->text().trimmed();
-				QString typedPrefix = componentReferencePrefixLineEdit->text().trimmed();
-				QString typedType = componentTypeComboBox->currentText().trimmed();
+				const QString typedName = componentNameLineEdit->text().trimmed();
+				const QString typedPrefix = componentReferencePrefixLineEdit->text().trimmed();
+				const QString typedType = componentTypeComboBox->currentText().trimmed();
 				if (!typedName.isEmpty())
 					comp.name = typedName;
 				if (!typedPrefix.isEmpty())
@@ -1750,11 +3305,11 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 					if (dynamic_cast<QGraphicsTextItem*>(item) || dynamic_cast<QGraphicsSimpleTextItem*>(item))
 						continue;
 
-					QRectF rect = item->sceneBoundingRect();
+					const QRectF rect = item->sceneBoundingRect();
 					if (rect.width() <= 0 || rect.height() <= 0 || rect.width() > 300.0 || rect.height() > 300.0)
 						continue;
 
-					bool isTaggedPad = (item->data(0).toString() == "Pad");
+					const bool isTaggedPad = (item->data(0).toString() == "Pad");
 					auto* shapeItem = dynamic_cast<QAbstractGraphicsShapeItem*>(item);
 					if (!isTaggedPad && (!shapeItem || shapeItem->brush().style() == Qt::NoBrush))
 						continue;
@@ -1789,42 +3344,103 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 					comp.footprintPads.append(padData);
 				}
 
-				comp.models3D.clear();
-				if (QQuickItem* rootObj = threeDViewport->rootObject())
+				const QList<Model3DItemData> previousModels = comp.models3D;
+				QList<Model3DItemData> exportedModels;
+				bool exportedValid = false;
+
+				if (threeDViewport)
 				{
-					QVariant returnedVal;
-					QMetaObject::invokeMethod(rootObj, "exportModels", Q_RETURN_ARG(QVariant, returnedVal));
-					const QVariantList modelsList = returnedVal.toList();
-
-					QString modelsDir = QCoreApplication::applicationDirPath() + "/libraries/models";
-					QDir().mkpath(modelsDir);
-
-					for (const QVariant& v : modelsList)
+					if (QQuickItem* rootObj = threeDViewport->rootObject())
 					{
-						QVariantMap m = v.toMap();
-						Model3DItemData mData;
-						mData.type = m["type"].toString();
-						mData.position = QVector3D(m["posX"].toFloat(), m["posY"].toFloat(), m["posZ"].toFloat());
-						mData.scale = QVector3D(m["scaleX"].toFloat(), m["scaleY"].toFloat(), m["scaleZ"].toFloat());
-						mData.rotation = QVector3D(m["rotX"].toFloat(), m["rotY"].toFloat(), m["rotZ"].toFloat());
-						mData.color = m["color"].toString();
+						QVariant returnedVal;
+						const bool invoked = QMetaObject::invokeMethod(
+							rootObj,
+							"exportModels",
+							Q_RETURN_ARG(QVariant, returnedVal)
+						);
 
-						QString srcStep = m["stepFilePath"].toString();
-						if (mData.type == "STEP" && !srcStep.isEmpty() && QFileInfo::exists(srcStep))
+						if (invoked && returnedVal.canConvert<QVariantList>())
 						{
-							QFileInfo srcInfo(srcStep);
-							QString destStep = modelsDir + "/" + srcInfo.fileName();
-							if (QFileInfo(srcStep).absoluteFilePath() != QFileInfo(destStep).absoluteFilePath())
-							{
-								QFile::remove(destStep);
-								QFile::copy(srcStep, destStep);
-							}
-							mData.stepFilePath = destStep;
-						}
+							const QVariantList modelsList = returnedVal.toList();
+							exportedValid = true;
 
-						comp.models3D.append(mData);
+							const QString modelsDir = QCoreApplication::applicationDirPath() + "/libraries/models";
+							QDir().mkpath(modelsDir);
+
+							for (const QVariant& v : modelsList)
+							{
+								if (!v.canConvert<QVariantMap>())
+									continue;
+
+								const QVariantMap m = v.toMap();
+								Model3DItemData mData;
+								mData.type = m.value("type").toString().trimmed();
+								mData.position = QVector3D(
+									m.value("posX").toFloat(),
+									m.value("posY").toFloat(),
+									m.value("posZ").toFloat()
+								);
+								mData.scale = QVector3D(
+									m.value("scaleX", 1.0f).toFloat(),
+									m.value("scaleY", 1.0f).toFloat(),
+									m.value("scaleZ", 1.0f).toFloat()
+								);
+								mData.rotation = QVector3D(
+									m.value("rotX").toFloat(),
+									m.value("rotY").toFloat(),
+									m.value("rotZ").toFloat()
+								);
+								mData.color = m.value("color").toString();
+
+								const QString srcStep = m.value("stepFilePath").toString().trimmed();
+								if (mData.type.isEmpty() && !srcStep.isEmpty())
+									mData.type = "STEP";
+
+								if (mData.type == "STEP" && !srcStep.isEmpty())
+								{
+									const QFileInfo srcInfo(srcStep);
+									if (srcInfo.exists())
+									{
+										const QString srcAbs = srcInfo.absoluteFilePath();
+										QString destStep = modelsDir + "/" + srcInfo.fileName();
+										const QFileInfo destInfo(destStep);
+
+										if (srcAbs != destInfo.absoluteFilePath())
+										{
+											if (destInfo.exists() && destInfo.size() != srcInfo.size())
+											{
+												const QString uniqueSuffix = QString::number(
+													qHash(srcAbs) & 0xffffffff, 16
+												);
+												destStep = QString("%1/%2_%3.%4")
+													.arg(modelsDir, srcInfo.completeBaseName(), uniqueSuffix, srcInfo.suffix());
+											}
+
+											if (!QFileInfo::exists(destStep) && !QFile::copy(srcAbs, destStep))
+												destStep = srcAbs;
+										}
+										mData.stepFilePath = destStep;
+									}
+									else
+									{
+										mData.stepFilePath = srcStep;
+									}
+								}
+
+								exportedModels.append(mData);
+							}
+						}
 					}
 				}
+
+				if (exportedValid && !exportedModels.isEmpty())
+					comp.models3D = exportedModels;
+				else if (!exportedValid && !previousModels.isEmpty())
+					comp.models3D = previousModels;
+				else if (exportedValid && exportedModels.isEmpty() && threeDViewport && threeDViewport->status() != QQuickWidget::Ready)
+					comp.models3D = previousModels;
+				else
+					comp.models3D = exportedModels;
 
 				if (auto* listItem = componentLibraryListWidget->item(index))
 					listItem->setText(comp.name);
@@ -2038,6 +3654,22 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 					}
 				}
 
+				if (effectiveComp.models3D.isEmpty())
+				{
+					for (const ComponentLibrary& saved : m_savedComponents)
+					{
+						const bool sameId = !saved.id.isEmpty() && saved.id == comp.id;
+						const bool sameName = !saved.name.isEmpty() &&
+							saved.name.compare(comp.name, Qt::CaseInsensitive) == 0;
+						if ((sameId || sameName) && !saved.models3D.isEmpty())
+						{
+							effectiveComp.models3D = saved.models3D;
+							comp.models3D = saved.models3D;
+							break;
+						}
+					}
+				}
+
 				populateFootprintSceneFromComponent(footprintScene, effectiveComp);
 				footprintScene->update();
 				footprintView->resetTransform();
@@ -2047,8 +3679,9 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 				else
 					footprintView->centerOn(0, 0);
 
-				syncModelsTo3DViewport(threeDViewport, comp.models3D);
+				syncModelsTo3DViewport(threeDViewport, effectiveComp.models3D);
 				};
+
 
 			int previousRow = -1;
 			connect(
@@ -2350,6 +3983,232 @@ pcb_lite::pcb_lite(QWidget* parent) : QMainWindow(parent)
 		}
 	);
 
+	// File > Open Project: .pcblite dosyasını okur, yeni sekmede şematik ve footprint'i geri yükler
+	connect(actionOpenProject, &QAction::triggered, this, [this, middleTabWidget]() {
+		const QString defaultDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/PCBliteProjects";
+		const QString filePath = QFileDialog::getOpenFileName(this, "Open Project", defaultDir, "PCB Lite Project (*.pcblite)");
+		if (filePath.isEmpty())
+			return;
+
+		QFile file(filePath);
+		if (!file.open(QIODevice::ReadOnly))
+		{
+			QMessageBox::warning(this, "Open Project", "The project file could not be opened.");
+			return;
+		}
+		const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+		if (!doc.isObject())
+		{
+			QMessageBox::warning(this, "Open Project", "The project file is not valid.");
+			return;
+		}
+		const QJsonObject root = doc.object();
+
+		QString projectName = root.value("project").toString();
+		if (projectName.isEmpty())
+			projectName = QFileInfo(filePath).completeBaseName();
+		const QString projectDir = QFileInfo(filePath).absolutePath();
+
+		projectNameGeneral = projectName;
+		projectFilePathGeneral = projectDir;
+		createTab(projectName, projectDir, middleTabWidget);
+
+		QWidget* page = middleTabWidget->currentWidget();
+		if (!page)
+			return;
+		auto* schematic = static_cast<pcb_lite_scene*>(page->property("schematicScene").value<QObject*>());
+		auto* footprint = static_cast<FootprintScene*>(page->property("footprintScene").value<QObject*>());
+		auto* boardState = reinterpret_cast<BoardDrawingState*>(page->property("boardStatePtr").value<quintptr>());
+		if (!schematic || !footprint)
+			return;
+
+		// 1) Şematik: komponentler (kütüphaneden) ve wire'lar
+		QStringList missing;
+		const QJsonObject schem = root.value("schematic").toObject();
+		for (const QJsonValue& v : schem.value("components").toArray())
+		{
+			const QJsonObject o = v.toObject();
+			const QString id = o.value("componentId").toString();
+
+			const ComponentLibrary* lib = nullptr;
+			for (const ComponentLibrary& c : m_savedComponents)
+			{
+				if (c.id == id)
+				{
+					lib = &c;
+					break;
+				}
+			}
+			if (!lib)
+			{
+				missing << o.value("reference").toString();
+				continue;
+			}
+
+			PlacedComponentData saved;
+			saved.componentId = id;
+			saved.componentType = o.value("componentType").toString();
+			saved.name = o.value("name").toString();
+			saved.reference = o.value("reference").toString();
+			saved.showRef = o.value("showRef").toBool(true);
+			saved.showName = o.value("showName").toBool(true);
+			saved.fontFamily = o.value("fontFamily").toString("Segoe UI");
+			saved.fontSize = o.value("fontSize").toInt(8);
+			saved.fontBold = o.value("fontBold").toBool(true);
+			saved.fontItalic = o.value("fontItalic").toBool(false);
+			saved.refColor = QColor(o.value("refColor").toString("#ffbd59"));
+			saved.nameColor = QColor(o.value("nameColor").toString("#88aac7"));
+
+			const QPointF pos(o.value("posX").toDouble(), o.value("posY").toDouble());
+			const QJsonArray sym = m_schematicSymbols.value(lib->id);
+			schematic->restorePlacedComponent(*lib, sym, saved, pos, o.value("rotation").toDouble());
+		}
+
+		for (const QJsonValue& v : schem.value("wires").toArray())
+		{
+			const QJsonObject o = v.toObject();
+			WireData w;
+			w.name = o.value("name").toString();
+			w.showName = o.value("showName").toBool(true);
+			w.fontSize = o.value("fontSize").toInt(8);
+			w.color = QColor(o.value("color").toString("#00ff66"));
+			for (const QJsonValue& pv : o.value("points").toArray())
+			{
+				const QJsonObject po = pv.toObject();
+				w.points.append(QPointF(po.value("x").toDouble(), po.value("y").toDouble()));
+			}
+			schematic->restoreWire(w);
+		}
+
+		// 2) Footprint: şematikten oluştur, sonra kayıtlı konum/rotasyonları uygula
+		syncSchematicToFootprintScene(schematic, footprint, m_savedComponents);
+
+		const QJsonObject fp = root.value("footprint").toObject();
+		QMap<QString, QJsonObject> placementMap;
+		for (const QJsonValue& v : fp.value("placements").toArray())
+		{
+			const QJsonObject o = v.toObject();
+			placementMap.insert(o.value("reference").toString(), o);
+		}
+		for (QGraphicsItem* it : footprint->items())
+		{
+			if (!it || it->data(0).toString() != "FootprintComponent")
+				continue;
+			const auto found = placementMap.constFind(it->data(1).toString());
+			if (found == placementMap.constEnd())
+				continue;
+			it->setPos(found.value().value("posX").toDouble(), found.value().value("posY").toDouble());
+			it->setRotation(found.value().value("rotation").toDouble());
+		}
+
+		// Board şekilleri
+		for (const QJsonValue& v : fp.value("boards").toArray())
+		{
+			const QJsonObject o = v.toObject();
+			const QString kind = o.value("kind").toString();
+			QGraphicsItem* item = nullptr;
+			bool isOutline = true;
+
+			if (kind == "rect")
+			{
+				item = footprint->addRect(o.value("x").toDouble(), o.value("y").toDouble(),
+					o.value("w").toDouble(), o.value("h").toDouble());
+			}
+			else if (kind == "ellipse")
+			{
+				item = footprint->addEllipse(o.value("x").toDouble(), o.value("y").toDouble(),
+					o.value("w").toDouble(), o.value("h").toDouble());
+			}
+			else if (kind == "polygon")
+			{
+				QPolygonF poly;
+				for (const QJsonValue& pv : o.value("points").toArray())
+				{
+					const QJsonObject po = pv.toObject();
+					poly << QPointF(po.value("x").toDouble(), po.value("y").toDouble());
+				}
+				item = footprint->addPolygon(poly);
+			}
+			else if (kind == "line")
+			{
+				item = footprint->addLine(o.value("x1").toDouble(), o.value("y1").toDouble(),
+					o.value("x2").toDouble(), o.value("y2").toDouble());
+			}
+			else if (kind == "path")
+			{
+				item = footprint->addPath(pathFromJsonElements(o.value("elements").toArray()));
+			}
+			else
+			{
+				continue;
+			}
+
+			item->setPos(o.value("posX").toDouble(), o.value("posY").toDouble());
+			item->setRotation(o.value("rotation").toDouble());
+			styleBoardItem(item, false);
+
+			// Silme/yeniden şekillendirme ve senkronizasyonun board'u koruyabilmesi için ilk şekli aktif board yap
+			if (boardState && isOutline && !boardState->boardItem)
+				boardState->boardItem = item;
+		}
+
+		// Track'ler
+		for (const QJsonValue& v : fp.value("tracks").toArray())
+		{
+			const QJsonObject o = v.toObject();
+			auto* track = new QGraphicsPathItem(pathFromJsonElements(o.value("elements").toArray()));
+			track->setPen(QPen(QColor("#ffbd59"), o.value("width").toDouble(4.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+			track->setBrush(Qt::NoBrush);
+			track->setData(0, "Track");
+			track->setData(2, o.value("net").toString());
+			track->setFlag(QGraphicsItem::ItemIsSelectable, true);
+			track->setZValue(1);
+			footprint->addItem(track);
+		}
+
+		rebuildRatsnest(footprint);
+
+		if (!missing.isEmpty())
+		{
+			QMessageBox::warning(this, "Open Project",
+				"These components were not found in the library and were skipped:\n" + missing.join(", "));
+		}
+		statusBar()->showMessage("Project opened: " + filePath, 4000);
+		});
+
+	// File > Save Project / Print Project: aktif proje sekmesi üzerinde çalışır
+	connect(actionSaveProject, &QAction::triggered, this, [this, middleTabWidget]() {
+		QWidget* page = middleTabWidget->currentWidget();
+		if (!page)
+			return;
+		const QString name = page->property("projectName").toString();
+		const QString path = page->property("projectPath").toString();
+		if (name.isEmpty() || path.isEmpty())
+			return;
+
+		auto* schematic = static_cast<pcb_lite_scene*>(page->property("schematicScene").value<QObject*>());
+		auto* footprint = static_cast<FootprintScene*>(page->property("footprintScene").value<QObject*>());
+
+		QDir().mkpath(path);
+		const QString filePath = path + "/" + name + ".pcblite";
+		if (saveProjectFile(filePath, name, schematic, footprint))
+			statusBar()->showMessage("Project saved: " + filePath, 4000);
+		else
+			QMessageBox::warning(this, "Save Project", "The project could not be saved.");
+		});
+
+	connect(actionPrintProject, &QAction::triggered, this, [this, middleTabWidget]() {
+		QWidget* page = middleTabWidget->currentWidget();
+		if (!page)
+			return;
+		const QString name = page->property("projectName").toString();
+		const QString path = page->property("projectPath").toString();
+		auto* schematic = static_cast<QGraphicsScene*>(static_cast<pcb_lite_scene*>(page->property("schematicScene").value<QObject*>()));
+		auto* footprint = static_cast<QGraphicsScene*>(static_cast<FootprintScene*>(page->property("footprintScene").value<QObject*>()));
+		auto* threeD = static_cast<QQuickWidget*>(page->property("threeDViewport").value<QObject*>());
+		showProjectPreview(this, name, path, schematic, footprint, threeD);
+		});
+
 	setCentralWidget(middleTabWidget);
 
 #pragma endregion
@@ -2619,6 +4478,7 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 
 	QStackedWidget* modeStack = new QStackedWidget(page);
 
+	// --- Schematic ---
 	QWidget* schematicPage = new QWidget(modeStack);
 	QVBoxLayout* schematicLayout = new QVBoxLayout(schematicPage);
 	schematicLayout->setContentsMargins(0, 0, 0, 0);
@@ -2633,6 +4493,29 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	schematicScene->setSceneRect(-1000, -1000, 2000, 2000);
 
 	QGraphicsView* schematicView = new QGraphicsView(schematicScene, schematicPage);
+	schematicView->setDragMode(QGraphicsView::RubberBandDrag);
+	schematicView->setRubberBandSelectionMode(Qt::ContainsItemShape);
+	auto selectionExpanding = std::make_shared<bool>(false);
+	connect(schematicScene, &QGraphicsScene::selectionChanged, page, [schematicScene, selectionExpanding]() {
+		if (*selectionExpanding)
+			return;
+		*selectionExpanding = true;
+		for (const PlacedComponentData& c : schematicScene->placedComponents())
+		{
+			if (!c.group || !c.group->isSelected())
+				continue;
+			if (c.refLabel)
+				c.refLabel->setSelected(true);
+			if (c.nameLabel)
+				c.nameLabel->setSelected(true);
+		}
+		for (const WireData& w : schematicScene->wires())
+		{
+			if (w.item && w.item->isSelected() && w.label)
+				w.label->setSelected(true);
+		}
+		*selectionExpanding = false;
+		});
 	schematicView->setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
 	schematicView->setMouseTracking(true);
 	schematicView->viewport()->setMouseTracking(true);
@@ -2643,6 +4526,8 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	page->setProperty("schematicScene", QVariant::fromValue<QObject*>(schematicScene));
 	page->setProperty("schematicView", QVariant::fromValue<QObject*>(schematicView));
 	page->setProperty("modeStack", QVariant::fromValue<QObject*>(modeStack));
+	page->setProperty("projectName", projectNameGeneral);
+	page->setProperty("projectPath", projectFilePathGeneral);
 
 	schematicLayout->addWidget(schematicToolBar);
 	schematicLayout->addWidget(schematicView, 1);
@@ -2703,6 +4588,7 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 		}
 		});
 
+	// --- Footprint & Board ---
 	QWidget* footprintPage = new QWidget(modeStack);
 	QVBoxLayout* footprintLayout = new QVBoxLayout(footprintPage);
 	footprintLayout->setContentsMargins(0, 0, 0, 0);
@@ -2711,23 +4597,190 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	QToolBar* footprintToolBar = new QToolBar(footprintPage);
 	QAction* syncFromSchematicAction = footprintToolBar->addAction("Sync from Schematic");
 	footprintToolBar->addSeparator();
-	footprintToolBar->addAction("Line");
-	footprintToolBar->addAction("Pad");
+	QAction* boardSelectAction = footprintToolBar->addAction("Select");
+	QAction* rotateFootprintAction = footprintToolBar->addAction("Rotate");
+	QAction* routeAction = footprintToolBar->addAction("Route");
+	routeAction->setCheckable(true);
+	footprintToolBar->addWidget(new QLabel("Width:"));
+	QDoubleSpinBox* routeWidthSpin = new QDoubleSpinBox(footprintToolBar);
+	routeWidthSpin->setRange(1.0, 30.0);
+	routeWidthSpin->setSingleStep(0.5);
+	routeWidthSpin->setValue(4.0);
+	footprintToolBar->addWidget(routeWidthSpin);
+	footprintToolBar->addSeparator();
+
+	// "Board" menu: Draw Board > (Line, Rectangle, Curve, Ellipse, Triangle), Delete Board
+	QToolButton* boardMenuButton = new QToolButton(footprintToolBar);
+	boardMenuButton->setText("Board");
+	boardMenuButton->setPopupMode(QToolButton::InstantPopup);
+
+	QMenu* boardMenu = new QMenu(boardMenuButton);
+	QMenu* drawBoardMenu = boardMenu->addMenu("Draw Board");
+	QAction* boardLineAction = drawBoardMenu->addAction("Line");
+	QAction* boardRectAction = drawBoardMenu->addAction("Rectangle");
+	QAction* boardCurveAction = drawBoardMenu->addAction("Curve");
+	QAction* boardEllipseAction = drawBoardMenu->addAction("Ellipse");
+	QAction* boardTriangleAction = drawBoardMenu->addAction("Triangle");
+	boardMenu->addSeparator();
+	QAction* boardRemoveAction = boardMenu->addAction("Delete Board");
+
+	boardMenuButton->setMenu(boardMenu);
+	footprintToolBar->addWidget(boardMenuButton);
+
+	// Board tools are now driven by the menu above; this toolbar is kept hidden
+	// so the existing mode-switch code that references it still works.
+	QToolBar* boardToolBar = new QToolBar(footprintPage);
+	boardToolBar->setVisible(false);
 
 	FootprintScene* footprintScene = new FootprintScene(footprintPage);
+	footprintScene->setResizeLocked(true);
+	footprintScene->onComponentsMoved = [footprintScene]() { rebuildRatsnest(footprintScene); };
 	footprintScene->setSceneRect(-500, -500, 1000, 750);
 
 	QGraphicsView* footprintView = new QGraphicsView(footprintScene, footprintPage);
+	footprintView->setDragMode(QGraphicsView::RubberBandDrag);
+	footprintView->setRubberBandSelectionMode(Qt::ContainsItemShape);
+	footprintView->setMouseTracking(true);
+	footprintView->viewport()->setMouseTracking(true);
 	footprintView->setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
 	footprintView->centerOn(0, 0);
 
 	footprintLayout->addWidget(footprintToolBar);
+	footprintLayout->addWidget(boardToolBar);
 	footprintLayout->addWidget(footprintView, 1);
 
-	connect(syncFromSchematicAction, &QAction::triggered, page, [this, schematicScene, footprintScene]() {
-		syncSchematicToFootprintScene(schematicScene, footprintScene, m_savedComponents);
+	auto boardState = std::make_shared<BoardDrawingState>();
+	auto* boardFilter = new BoardViewportFilter(footprintView, footprintScene, boardState, footprintPage);
+	footprintView->viewport()->installEventFilter(boardFilter);
+
+	auto routeState = std::make_shared<TraceRouteState>();
+	routeState->onTracksChanged = [footprintScene]() { rebuildRatsnest(footprintScene); };
+	auto* routeFilter = new TraceRoutingFilter(footprintView, footprintScene, routeState, boardState, routeAction, footprintPage);
+	footprintView->viewport()->installEventFilter(routeFilter);
+	footprintView->installEventFilter(routeFilter);
+	connect(routeAction, &QAction::toggled, page, [routeFilter](bool on) { routeFilter->setRouteModeEnabled(on); });
+	connect(routeWidthSpin, static_cast<void (QDoubleSpinBox::*)(double)>(&QDoubleSpinBox::valueChanged), page, [routeState, footprintScene](double v) {
+		routeState->width = v;
+		if (routeState->routing)
+			return;
+		// Seçili track'lerin genişliğini değiştir
+		for (QGraphicsItem* it : footprintScene->selectedItems())
+		{
+			auto* track = qgraphicsitem_cast<QGraphicsPathItem*>(it);
+			if (!track || track->data(0).toString() != "Track")
+				continue;
+			QPen pen = track->pen();
+			pen.setWidthF(v);
+			track->setPen(pen);
+		}
+		});
+	for (QAction* other : { boardSelectAction, boardLineAction, boardRectAction, boardCurveAction, boardEllipseAction, boardTriangleAction, boardRemoveAction })
+		connect(other, &QAction::triggered, page, [routeAction]() { routeAction->setChecked(false); });
+
+	auto clearBoard = [footprintScene, boardState]() {
+		if (boardState->previewItem)
+		{
+			footprintScene->removeItem(boardState->previewItem);
+			delete boardState->previewItem;
+			boardState->previewItem = nullptr;
+		}
+		if (boardState->boardItem)
+		{
+			footprintScene->removeItem(boardState->boardItem);
+			delete boardState->boardItem;
+			boardState->boardItem = nullptr;
+		}
+		const QList<QGraphicsItem*> items = footprintScene->items();
+		for (QGraphicsItem* it : items)
+		{
+			if (it && it->data(0).toString() == "BoardOutline")
+			{
+				footprintScene->removeItem(it);
+				delete it;
+			}
+		}
+		boardState->dragging = false;
+		};
+
+	auto setBoardTool = [boardState, footprintView](BoardDrawingState::Tool t, Qt::CursorShape cursor) {
+		boardState->activeTool = t;
+		footprintView->viewport()->setCursor(cursor);
+		};
+
+	connect(boardLineAction, &QAction::triggered, page, [setBoardTool]() {
+		setBoardTool(BoardDrawingState::Tool::Line, Qt::CrossCursor);
+		});
+	connect(boardRectAction, &QAction::triggered, page, [setBoardTool]() {
+		setBoardTool(BoardDrawingState::Tool::Rectangle, Qt::CrossCursor);
+		});
+	connect(boardEllipseAction, &QAction::triggered, page, [setBoardTool]() {
+		setBoardTool(BoardDrawingState::Tool::Ellipse, Qt::CrossCursor);
+		});
+	connect(boardCurveAction, &QAction::triggered, page, [setBoardTool]() {
+		setBoardTool(BoardDrawingState::Tool::Curve, Qt::CrossCursor);
+		});
+	connect(boardTriangleAction, &QAction::triggered, page, [setBoardTool]() {
+		setBoardTool(BoardDrawingState::Tool::Triangle, Qt::CrossCursor);
+		});
+	auto rotateSelectedFootprints = [footprintScene](qreal deltaDegrees) {
+		QList<QGraphicsItem*> components;
+		for (QGraphicsItem* item : footprintScene->selectedItems())
+		{
+			// Pads are children of the component group: walk up to the group
+			QGraphicsItem* top = item;
+			while (top->parentItem())
+				top = top->parentItem();
+			if (top->data(0).toString() == "FootprintComponent" && !components.contains(top))
+				components.append(top);
+		}
+		for (QGraphicsItem* comp : components)
+		{
+			qreal angle = std::fmod(comp->rotation() + deltaDegrees, 360.0);
+			if (angle < 0.0)
+				angle += 360.0;
+			comp->setRotation(angle);
+		}
+		rebuildRatsnest(footprintScene);
+		};
+
+	connect(rotateFootprintAction, &QAction::triggered, page, [rotateSelectedFootprints]() {
+		rotateSelectedFootprints(90.0);
 		});
 
+	QShortcut* rotateShortcut = new QShortcut(QKeySequence(Qt::Key_R), footprintView);
+	rotateShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+	connect(rotateShortcut, &QShortcut::activated, page, [rotateSelectedFootprints]() {
+		rotateSelectedFootprints(90.0);
+		});
+
+	connect(boardSelectAction, &QAction::triggered, page, [setBoardTool]() {
+		setBoardTool(BoardDrawingState::Tool::None, Qt::ArrowCursor);
+		});
+	connect(boardRemoveAction, &QAction::triggered, page, [clearBoard, setBoardTool]() {
+		clearBoard();
+		setBoardTool(BoardDrawingState::Tool::None, Qt::ArrowCursor);
+		});
+
+	connect(syncFromSchematicAction, &QAction::triggered, page, [this, schematicScene, footprintScene, boardState]() {
+		QGraphicsItem* savedBoard = boardState->boardItem;
+		if (savedBoard && savedBoard->scene() == footprintScene)
+			footprintScene->removeItem(savedBoard);
+
+		syncSchematicToFootprintScene(schematicScene, footprintScene, m_savedComponents);
+
+		if (savedBoard)
+		{
+			footprintScene->addItem(savedBoard);
+			styleBoardItem(savedBoard, false);
+		}
+		});
+
+	page->setProperty("boardToolBar", QVariant::fromValue<QObject*>(boardToolBar));
+	page->setProperty("footprintView", QVariant::fromValue<QObject*>(footprintView));
+	page->setProperty("footprintScene", QVariant::fromValue<QObject*>(footprintScene));
+	page->setProperty("boardStatePtr", QVariant::fromValue<quintptr>(reinterpret_cast<quintptr>(boardState.get())));
+
+	// --- 3D ---
 	QWidget* threeDPage = new QWidget(modeStack);
 	QVBoxLayout* threeDLayout = new QVBoxLayout(threeDPage);
 	threeDLayout->setContentsMargins(0, 0, 0, 0);
@@ -2747,10 +4800,12 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	threeDLayout->addWidget(threeDToolBar);
 	threeDLayout->addWidget(threeDViewport, 1);
 
+	page->setProperty("threeDViewport", QVariant::fromValue<QObject*>(threeDViewport));
 	modeStack->addWidget(schematicPage);
 	modeStack->addWidget(footprintPage);
 	modeStack->addWidget(threeDPage);
 
+	// --- Alt Mod Çubuğu ---
 	QStatusBar* pageStatusBar = new QStatusBar(page);
 
 	QButtonGroup* pageProjectTypeButtonGroup = new QButtonGroup(page);
@@ -2781,11 +4836,153 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	pageStatusBar->addPermanentWidget(pageFootprintButton);
 	pageStatusBar->addPermanentWidget(page3DButton);
 
-	connect(pageProjectTypeButtonGroup, &QButtonGroup::idClicked, page, [this, modeStack, schematicScene, footprintScene](int id) {
+	connect(pageProjectTypeButtonGroup, &QButtonGroup::idClicked, page, [this, modeStack, schematicScene, footprintScene, boardToolBar, boardState, footprintView, threeDViewport](int id) {
 		modeStack->setCurrentIndex(id);
-		if (id == 1)
+		if (id == 2)
 		{
-			syncSchematicToFootprintScene(schematicScene, footprintScene, m_savedComponents);
+			// 3D sahnesi: board, pad'ler, yollar ve komponent 3D modelleri footprint'ten alınır
+			const qreal fpScale = 0.015; // QML tarafındaki footprintScale ile aynı olmalı
+			const qreal piValue = 3.14159265358979323846;
+
+			QVariantList boardShapes, pads, tracks, models;
+			QMap<QString, QPointF> groupPos;
+			QMap<QString, qreal> groupRot;
+
+			for (QGraphicsItem* it : footprintScene->items())
+			{
+				if (!it)
+					continue;
+				const QString tag = it->data(0).toString();
+
+				if (tag == "BoardOutline" && (it->flags() & QGraphicsItem::ItemIsSelectable))
+				{
+					const QRectF r = it->sceneBoundingRect();
+					QVariantMap m;
+					m["kind"] = qgraphicsitem_cast<QGraphicsEllipseItem*>(it) ? "ellipse" : "rect";
+					m["cx"] = r.center().x();
+					m["cy"] = r.center().y();
+					m["w"] = r.width();
+					m["h"] = r.height();
+					boardShapes.append(m);
+				}
+				else if (tag == "FootprintComponent")
+				{
+					groupPos.insert(it->data(1).toString(), it->pos());
+					groupRot.insert(it->data(1).toString(), it->rotation());
+				}
+				else if (tag == "Pad")
+				{
+					const QRectF r = it->boundingRect();
+					const QPointF c = it->mapToScene(r.center());
+					const QTransform t = it->sceneTransform();
+					const qreal rotDeg = std::atan2(t.m12(), t.m11()) * 180.0 / piValue;
+					const QString shape = it->data(3).toString();
+					const bool tht = shape.endsWith("-tht");
+					QVariantMap m;
+					m["x"] = c.x();
+					m["y"] = c.y();
+					m["w"] = r.width();
+					m["h"] = r.height();
+					m["rot"] = rotDeg;
+					m["shape"] = tht ? shape.left(shape.size() - 4) : shape;
+					m["tht"] = tht;
+					pads.append(m);
+				}
+				else if (tag == "Track")
+				{
+					auto* pathItem = qgraphicsitem_cast<QGraphicsPathItem*>(it);
+					if (!pathItem)
+						continue;
+					const QPainterPath path = pathItem->path();
+					const qreal w = pathItem->pen().widthF();
+					for (int i = 1; i < path.elementCount(); ++i)
+					{
+						const QPointF a = it->mapToScene(QPointF(path.elementAt(i - 1).x, path.elementAt(i - 1).y));
+						const QPointF b = it->mapToScene(QPointF(path.elementAt(i).x, path.elementAt(i).y));
+						QVariantMap m;
+						m["x1"] = a.x();
+						m["y1"] = a.y();
+						m["x2"] = b.x();
+						m["y2"] = b.y();
+						m["w"] = w;
+						tracks.append(m);
+					}
+				}
+			}
+
+			// Komponent 3D modelleri: her yerleştirilmiş komponentin kütüphane modelleri footprint konumuna göre dizilir
+			for (const PlacedComponentData& pc : schematicScene->placedComponents())
+			{
+				if (!groupPos.contains(pc.reference))
+					continue;
+
+				const ComponentLibrary* lib = nullptr;
+				for (const ComponentLibrary& item : m_savedComponents)
+				{
+					if (item.id == pc.componentId)
+					{
+						lib = &item;
+						break;
+					}
+				}
+				if (!lib)
+					continue;
+
+				const QPointF gp = groupPos.value(pc.reference);
+				const qreal gr = groupRot.value(pc.reference);
+				const qreal a = -gr * piValue / 180.0;
+
+				for (const Model3DItemData& md : lib->models3D)
+				{
+					const qreal mx = md.position.x();
+					const qreal mz = md.position.z();
+					QVariantMap m;
+					m["type"] = (md.type.isEmpty() && !md.stepFilePath.isEmpty()) ? QString("STEP") : md.type;
+					m["stepFilePath"] = md.stepFilePath;
+					m["posX"] = gp.x() * fpScale + mx * std::cos(a) + mz * std::sin(a);
+					m["posY"] = md.position.y();
+					m["posZ"] = gp.y() * fpScale - mx * std::sin(a) + mz * std::cos(a);
+					m["scaleX"] = md.scale.x();
+					m["scaleY"] = md.scale.y();
+					m["scaleZ"] = md.scale.z();
+					m["rotX"] = md.rotation.x();
+					m["rotY"] = md.rotation.y() - gr;
+					m["rotZ"] = md.rotation.z();
+					m["color"] = md.color;
+					models.append(m);
+				}
+			}
+
+			QVariantMap scene;
+			scene["boards"] = boardShapes;
+			scene["pads"] = pads;
+			scene["tracks"] = tracks;
+			scene["models"] = models;
+
+			if (threeDViewport->status() == QQuickWidget::Ready)
+			{
+				if (QQuickItem* rootObj = threeDViewport->rootObject())
+					QMetaObject::invokeMethod(rootObj, "syncScene", Q_ARG(QVariant, QVariant(scene)));
+			}
+		}
+		if (id != 1)
+		{
+			boardToolBar->setVisible(false);
+			boardState->activeTool = BoardDrawingState::Tool::None;
+			footprintView->viewport()->setCursor(Qt::ArrowCursor);
+			return;
+		}
+
+		QGraphicsItem* savedBoard = boardState->boardItem;
+		if (savedBoard && savedBoard->scene() == footprintScene)
+			footprintScene->removeItem(savedBoard);
+
+		syncSchematicToFootprintScene(schematicScene, footprintScene, m_savedComponents);
+
+		if (savedBoard)
+		{
+			footprintScene->addItem(savedBoard);
+			styleBoardItem(savedBoard, false);
 		}
 		});
 
@@ -2807,11 +5004,42 @@ void pcb_lite::createTab(const QString& projectNameGeneral, const QString& proje
 	tabWidget->tabBar()->setTabButton(index, QTabBar::RightSide, btnContainer);
 
 	connect(closeBtn, &QPushButton::clicked, [tabWidget, page]() {
+		// Kaydedilmemiş değişiklikler için onay: Hayır -> proje açık kalır, Evet -> sekme kapanır
+		const QMessageBox::StandardButton answer = QMessageBox::question(
+			tabWidget,
+			"Close Project",
+			"There are unsaved changes. Are you sure you don't want to save the latest version of the project?",
+			QMessageBox::Yes | QMessageBox::No,
+			QMessageBox::No);
+		if (answer != QMessageBox::Yes)
+			return;
+
 		int i = tabWidget->indexOf(page);
 		if (i != -1) {
 			tabWidget->removeTab(i);
 			page->deleteLater();
 		}
+		});
+
+	// Schematic her değiştiğinde footprint'i kısa gecikmeyle (debounce) otomatik yeniden senkronize et
+	auto* footprintResyncTimer = new QTimer(page);
+	footprintResyncTimer->setSingleShot(true);
+	footprintResyncTimer->setInterval(120);
+	connect(footprintResyncTimer, &QTimer::timeout, page, [this, schematicScene, footprintScene, boardState]() {
+		QGraphicsItem* savedBoard = boardState->boardItem;
+		if (savedBoard && savedBoard->scene() == footprintScene)
+			footprintScene->removeItem(savedBoard);
+
+		syncSchematicToFootprintScene(schematicScene, footprintScene, m_savedComponents);
+
+		if (savedBoard)
+		{
+			footprintScene->addItem(savedBoard);
+			styleBoardItem(savedBoard, false);
+		}
+		});
+	connect(schematicScene, &QGraphicsScene::changed, page, [footprintResyncTimer]() {
+		footprintResyncTimer->start();
 		});
 
 	connect(schematicScene, &pcb_lite_scene::mousePositionChanged, this, [this](const QPointF& pos) {
@@ -2950,7 +5178,7 @@ void pcb_lite_scene::applyWireStyle(WireData& wire)
 	{
 		wire.label = addSimpleText(wire.name);
 		wire.label->setBrush(QColor("#ffd166"));
-		wire.label->setFlag(QGraphicsItem::ItemIsSelectable, false);
+		wire.label->setFlag(QGraphicsItem::ItemIsSelectable, true);
 	}
 	else
 	{
@@ -3797,6 +6025,9 @@ void pcb_lite_scene::rotateSelectedComponents(qreal deltaDegrees)
 
 void pcb_lite_scene::drawBackground(QPainter* painter, const QRectF& rect)
 {
+	if (s_printingScene)
+		return;
+
 	qreal left = rect.left();
 	qreal right = rect.right();
 	qreal top = rect.top();
@@ -3814,13 +6045,22 @@ void pcb_lite_scene::drawBackground(QPainter* painter, const QRectF& rect)
 		painter->drawLine(QPointF(left, y), QPointF(right, y));
 }
 
+// Kutuyla seçim: sürükleme başlangıcı ve bayrağı
+static QPointF s_boxStart;
+static bool s_boxActive = false;
+
 void pcb_lite_scene::mousePressEvent(QGraphicsSceneMouseEvent* event)
 {
+	s_boxActive = false;
 	if (event->button() == Qt::RightButton)
 	{
 		if (m_isDrawingWire)
 		{
 			finishActiveWire();
+			pcbLiteSchematicDrawingTool = PcbLiteSchematicDrawingTool::None;
+			if (event->widget())
+				event->widget()->setCursor(Qt::ArrowCursor);
+			event->accept();
 			return;
 		}
 
@@ -3829,6 +6069,7 @@ void pcb_lite_scene::mousePressEvent(QGraphicsSceneMouseEvent* event)
 			cancelPlacingComponent();
 			if (event->widget())
 				event->widget()->setCursor(Qt::ArrowCursor);
+			event->accept();
 			return;
 		}
 
@@ -3848,6 +6089,7 @@ void pcb_lite_scene::mousePressEvent(QGraphicsSceneMouseEvent* event)
 			else if (chosen == deleteAction)
 				deleteWire(wireIdx);
 
+			event->accept();
 			return;
 		}
 
@@ -3870,6 +6112,8 @@ void pcb_lite_scene::mousePressEvent(QGraphicsSceneMouseEvent* event)
 				openComponentPropertiesDialog(compIdx);
 			else if (chosen == deleteCompAction)
 				deleteComponent(compIdx);
+
+			event->accept();
 			return;
 		}
 
@@ -3908,7 +6152,26 @@ void pcb_lite_scene::mousePressEvent(QGraphicsSceneMouseEvent* event)
 
 				if (m_activeWireItem)
 					m_activeWireItem->setPath(buildPathFromPoints(m_committedPoints));
+
+				// Pin'e tıklanınca wire biter (footprint route'undaki gibi); araç modu açık kalır
+				const bool onPin = [this, &event]() {
+					for (const PlacedComponentData& c : m_placedComponents)
+					{
+						if (!c.group)
+							continue;
+						for (QGraphicsItem* child : c.group->childItems())
+						{
+							if (child && child->data(0).toString() == "Pin" &&
+								QLineF(event->scenePos(), child->sceneBoundingRect().center()).length() <= 12.0)
+								return true;
+						}
+					}
+					return false;
+					}();
+				if (onPin)
+					finishActiveWire();
 			}
+			event->accept();
 			return;
 		}
 
@@ -3950,6 +6213,7 @@ void pcb_lite_scene::mousePressEvent(QGraphicsSceneMouseEvent* event)
 			cancelPlacingComponent();
 			if (event->widget())
 				event->widget()->setCursor(Qt::ArrowCursor);
+			event->accept();
 			return;
 		}
 
@@ -3957,7 +6221,9 @@ void pcb_lite_scene::mousePressEvent(QGraphicsSceneMouseEvent* event)
 		int wireIdx = findWireIndexByItem(clickedItem);
 		if (wireIdx != -1)
 		{
-			int vIdx = findVertexIndex(m_wires[wireIdx], event->scenePos());
+			// Köşe sürükleme yalnızca wire zaten seçiliyken; aksi halde kutu seçimi başlar
+			int vIdx = (m_wires[wireIdx].item && m_wires[wireIdx].item->isSelected())
+				? findVertexIndex(m_wires[wireIdx], event->scenePos()) : -1;
 			if (vIdx != -1)
 			{
 				m_isReshapingWire = true;
@@ -3966,11 +6232,40 @@ void pcb_lite_scene::mousePressEvent(QGraphicsSceneMouseEvent* event)
 				clearSelection();
 				if (m_wires[wireIdx].item)
 					m_wires[wireIdx].item->setSelected(true);
+				event->accept();
 				return;
 			}
 		}
+
+		const bool isComponentLabel = (clickedItem && clickedItem->data(0).toString() == "ComponentLabel");
+		int compIdx = isComponentLabel ? -1 : findComponentIndexByItem(clickedItem);
+		if (compIdx != -1 && m_placedComponents[compIdx].group)
+		{
+			// Ctrl/Shift ile tıklama: seçime ekle ya da seçimden çıkar, taşımaya başlama
+			if (event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))
+			{
+				m_placedComponents[compIdx].group->setSelected(!m_placedComponents[compIdx].group->isSelected());
+				event->accept();
+				return;
+			}
+
+			m_isMovingComponent = true;
+			m_movingComponentIndex = compIdx;
+			m_lastComponentPos = m_placedComponents[compIdx].group->pos();
+			m_componentDragStartScenePos = event->scenePos();
+
+			if (!m_placedComponents[compIdx].group->isSelected())
+			{
+				clearSelection();
+				m_placedComponents[compIdx].group->setSelected(true);
+			}
+			event->accept();
+			return;
+		}
 	}
 
+	s_boxStart = event->scenePos();
+	s_boxActive = true;
 	QGraphicsScene::mousePressEvent(event);
 }
 
@@ -4000,6 +6295,36 @@ void pcb_lite_scene::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
 			w.points[m_reshapePointIndex] = snapToGrid(event->scenePos());
 			updateWireGeometry(w);
 		}
+	}
+
+	if (m_isMovingComponent && m_movingComponentIndex >= 0 && m_movingComponentIndex < m_placedComponents.size())
+	{
+		PlacedComponentData& c = m_placedComponents[m_movingComponentIndex];
+		if (c.group)
+		{
+			QPointF rawTarget = m_lastComponentPos + (event->scenePos() - m_componentDragStartScenePos);
+			QPointF snappedPos = snapPointToGrid(rawTarget);
+			QPointF delta = snappedPos - c.group->pos();
+
+			if (!delta.isNull())
+			{
+				for (PlacedComponentData& other : m_placedComponents)
+				{
+					if (!other.group || !other.group->isSelected())
+						continue;
+					other.group->moveBy(delta.x(), delta.y());
+					if (other.refLabel)
+						other.refLabel->moveBy(delta.x(), delta.y());
+					if (other.nameLabel)
+						other.nameLabel->moveBy(delta.x(), delta.y());
+				}
+			}
+		}
+
+		mouseScenePoint = event->scenePos();
+		emit mousePositionChanged(mouseScenePoint);
+		event->accept();
+		return;
 	}
 
 	if (m_isDrawingWire && m_activeWireItem && !m_committedPoints.isEmpty())
@@ -4040,7 +6365,65 @@ void pcb_lite_scene::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
 		return;
 	}
 
+	if (m_isMovingComponent)
+	{
+		if (m_movingComponentIndex >= 0 && m_movingComponentIndex < m_placedComponents.size())
+		{
+			PlacedComponentData& c = m_placedComponents[m_movingComponentIndex];
+			if (c.group)
+			{
+				QPointF snappedPos = snapPointToGrid(c.group->pos());
+				QPointF delta = snappedPos - c.group->pos();
+				c.group->setPos(snappedPos);
+				if (!delta.isNull())
+				{
+					if (c.refLabel)
+						c.refLabel->moveBy(delta.x(), delta.y());
+					if (c.nameLabel)
+						c.nameLabel->moveBy(delta.x(), delta.y());
+				}
+			}
+		}
+
+		m_isMovingComponent = false;
+		m_movingComponentIndex = -1;
+		event->accept();
+		return;
+	}
+
 	QGraphicsScene::mouseReleaseEvent(event);
+
+	// Kutu seçimi: kutunun tamamen içinde kalan komponent ve wire'ları seç
+	if (s_boxActive && event->button() == Qt::LeftButton)
+	{
+		s_boxActive = false;
+		const QRectF box = QRectF(s_boxStart, event->scenePos()).normalized();
+		if (box.width() > 4.0 || box.height() > 4.0)
+		{
+			if (!(event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)))
+				clearSelection();
+			// Kutunun içinde tamamen kalan her üst seviye öğe: komponent, komponent adı, wire, wire adı, yazı
+			for (QGraphicsItem* it : items(box, Qt::ContainsItemBoundingRect))
+			{
+				if (it->parentItem() == nullptr && (it->flags() & QGraphicsItem::ItemIsSelectable))
+					it->setSelected(true);
+			}
+			// Wire'lar kutunun kenarına değse bile seçilir (bir kısmı kutunun içindeyse yeterli)
+			for (const WireData& w : m_wires)
+			{
+				if (w.item && box.intersects(w.item->sceneBoundingRect()))
+					w.item->setSelected(true);
+			}
+		}
+	}
+
+	for (const PlacedComponentData& c : m_placedComponents)
+	{
+		if (c.refLabel && c.refLabel->isSelected())
+			c.refLabel->setPos(snapPointToGrid(c.refLabel->pos()));
+		if (c.nameLabel && c.nameLabel->isSelected())
+			c.nameLabel->setPos(snapPointToGrid(c.nameLabel->pos()));
+	}
 }
 
 void pcb_lite_scene::mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event)
@@ -4126,6 +6509,14 @@ void pcb_lite_scene::setPcbLiteSchematicDrawingTool(PcbLiteSchematicDrawingTool 
 		cancelPlacingComponent();
 
 	pcbLiteSchematicDrawingTool = tool;
+}
+
+QPointF pcb_lite_scene::snapPointToGrid(const QPointF& pos, qreal gridSize) const
+{
+	return QPointF(
+		qRound(pos.x() / gridSize) * gridSize,
+		qRound(pos.y() / gridSize) * gridSize
+	);
 }
 
 pcb_lite::~pcb_lite()

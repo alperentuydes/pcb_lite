@@ -37,6 +37,7 @@ private:
     QString projectFilePathGeneral;
     QLabel* m_mousePositionLabel = nullptr;
 
+
     // Her bileşenin Schematic sekmesinde çizilen gerçek sembol verisi (id -> JSON şekil dizisi)
     QMap<QString, QJsonArray> m_schematicSymbols;
 
@@ -94,9 +95,19 @@ public:
     PcbLiteSchematicDrawingTool pcbLiteSchematicDrawingTool = PcbLiteSchematicDrawingTool::None;
     const QList<PlacedComponentData>& placedComponents() const { return m_placedComponents; }
     const QList<WireData>& wires() const { return m_wires; }
+    // Proje açma: kayıtlı komponent ve wire'ları sahneye geri yükler
+    void restorePlacedComponent(const ComponentLibrary& comp, const QJsonArray& symbolData, const PlacedComponentData& saved, const QPointF& pos, qreal rotation);
+    void restoreWire(const WireData& saved);
 
     void setPcbLiteSchematicDrawingTool(PcbLiteSchematicDrawingTool selectedTool);
     void startPlacingComponent(const ComponentLibrary& comp, const QJsonArray& symbolData = QJsonArray());
+
+    bool m_isMovingComponent = false;
+    int m_movingComponentIndex = -1;
+    QPointF m_lastComponentPos;
+    QPointF m_componentDragStartScenePos;
+
+    QPointF snapPointToGrid(const QPointF& pos, qreal gridSize = 10.0) const;
 
 signals:
     void mousePositionChanged(const QPointF& pos);

@@ -23,6 +23,16 @@ Item {
     // 2D Footprint sahnesi ile 3D zemin arasındaki ölçek çarpanı
     property real footprintScale: 0.015
 
+    function normalizeLocalPath(p) {
+        if (!p || p.length === 0)
+            return ""
+        if (p.startsWith("file:///"))
+            return decodeURIComponent(p.slice(8))
+        if (p.startsWith("file://"))
+            return decodeURIComponent(p.slice(7))
+        return p
+    }
+
     function updateCameraPosition() {
         var yawRad = camYaw * Math.PI / 180.0
         var pitchRad = -camPitch * Math.PI / 180.0
@@ -75,7 +85,7 @@ Item {
 
         var newObj = stepComp.createObject(originNode, {
             "position": Qt.vector3d(offsetX, 1.5, offsetZ),
-            "stepPath": filePath
+            "stepPath": normalizeLocalPath(filePath)
         })
 
         if (newObj) {
@@ -84,7 +94,7 @@ Item {
         }
     }
 
-function clearAllModels() {
+    function clearAllModels() {
         selectedModel = null
         shapeCount = 0
         for (var i = originNode.children.length - 1; i >= 0; i--) {
@@ -93,6 +103,11 @@ function clearAllModels() {
                 child.destroy()
             }
         }
+    }
+
+    // C++ syncModelsTo3DViewport uyumluluğu
+    function clearModels() {
+        clearAllModels()
     }
 
     // Sahnedeki tüm 3D parçaları C++'a kaydetmek üzere dizi olarak döndürür
@@ -124,6 +139,9 @@ function clearAllModels() {
     // Kayıtlı bir bileşeni açarken 3D modelleri sahneye geri yükler
     function importModels(models) {
         clearAllModels()
+        if (!models)
+            return
+
         for (var i = 0; i < models.length; i++) {
             var m = models[i]
             var comp = null
@@ -131,12 +149,12 @@ function clearAllModels() {
                 "position": Qt.vector3d(m.posX, m.posY, m.posZ),
                 "scale": Qt.vector3d(m.scaleX, m.scaleY, m.scaleZ),
                 "eulerRotation": Qt.vector3d(m.rotX, m.rotY, m.rotZ),
-                "customColor": m.color
+                "customColor": m.color || "#ced4da"
             }
 
             if (m.type === "STEP") {
                 comp = stepComp
-                props["stepPath"] = m.stepFilePath
+                props["stepPath"] = normalizeLocalPath(m.stepFilePath)
             } else if (m.type === "Cylinder") {
                 comp = cylinderComp
             } else if (m.type === "Rectangle") {
@@ -152,6 +170,11 @@ function clearAllModels() {
                 shapeCount++
             }
         }
+    }
+
+    // C++ syncModelsTo3DViewport uyumluluğu
+    function loadModels(models) {
+        importModels(models)
     }
 
     function deleteSelected() {
@@ -192,11 +215,134 @@ function clearAllModels() {
             }
 
             padOverlayComp.createObject(footprintOverlayNode, {
-                "position": Qt.vector3d(posX, 0.02, posZ),
+                "position": Qt.vector3d(posX, 0.045, posZ),
                 "scale": Qt.vector3d(sizeX / 100.0, 0.0005, sizeZ / 100.0),
                 "isRound": p.isRound,
                 "eulerRotation": Qt.vector3d(0, -p.rotation, 0)
             })
+        }
+    }
+
+    // C++ tarafından gönderilen Footprint board şekillerini 3D'de levha olarak çizer
+    function syncBoard(shapes) {
+        for (var i = boardOverlayNode.children.length - 1; i >= 0; i--) {
+            boardOverlayNode.children[i].destroy()
+        }
+        if (!shapes)
+            return
+
+        var thickness = 0.04   // Levha kalınlığı (dünya birimi)
+        for (var j = 0; j < shapes.length; j++) {
+            var b = shapes[j]
+            var w = Math.max(0.05, b.w * footprintScale)
+            var d = Math.max(0.05, b.h * footprintScale)
+            var comp = (b.kind === "ellipse") ? boardCylComp : boardRectComp
+            comp.createObject(boardOverlayNode, {
+                "position": Qt.vector3d(b.cx * footprintScale, thickness * 0.5, b.cy * footprintScale),
+                "scale": Qt.vector3d(w / 100.0, thickness / 100.0, d / 100.0)
+            })
+        }
+    }
+
+    // Footprint verisini (board, pad, yol, komponent modelleri) tek seferde sahneye çizer
+    function syncScene(data) {
+        if (!data)
+            return
+        syncBoard(data.boards)
+        syncPads(data.pads)
+        syncTracks(data.tracks)
+        syncSceneModels(data.models)
+    }
+
+    // Pad'leri şekline göre çizer: round/ellipse/octagon silindir, diğerleri küp. THT pad'lerde delik gösterilir
+    function syncPads(pads) {
+        clearFootprintPads()
+        if (!pads)
+            return
+        for (var i = 0; i < pads.length; i++) {
+            var p = pads[i]
+            var sx = Math.max(0.08, p.w * footprintScale)
+            var sz = Math.max(0.08, p.h * footprintScale)
+            var isRound = (p.shape === "round" || p.shape === "ellipse" || p.shape === "octagon")
+            if (p.shape === "round" || p.shape === "ellipse") {
+                var dia = Math.min(sx, sz)
+                sx = dia
+                sz = dia
+            }
+            var cx = p.x * footprintScale
+            var cz = p.y * footprintScale
+            padOverlayComp.createObject(footprintOverlayNode, {
+                "position": Qt.vector3d(cx, 0.045, cz),
+                "scale": Qt.vector3d(sx / 100.0, 0.0005, sz / 100.0),
+                "isRound": isRound,
+                "eulerRotation": Qt.vector3d(0, -p.rot, 0)
+            })
+            if (p.tht) {
+                var dd = Math.min(sx, sz) * 0.45
+                padHoleComp.createObject(footprintOverlayNode, {
+                    "position": Qt.vector3d(cx, 0.046, cz),
+                    "scale": Qt.vector3d(dd / 100.0, 0.0006, dd / 100.0),
+                    "eulerRotation": Qt.vector3d(0, -p.rot, 0)
+                })
+            }
+        }
+    }
+
+    // Footprint'te çizilen yolları (track) levha üstünde bakır şerit olarak çizer
+    function syncTracks(tracks) {
+        for (var i = footprintTrackNode.children.length - 1; i >= 0; i--) {
+            footprintTrackNode.children[i].destroy()
+        }
+        if (!tracks)
+            return
+        for (var j = 0; j < tracks.length; j++) {
+            var t = tracks[j]
+            var dx = (t.x2 - t.x1) * footprintScale
+            var dz = (t.y2 - t.y1) * footprintScale
+            var len = Math.sqrt(dx * dx + dz * dz)
+            if (len < 0.0001)
+                continue
+            var width = Math.max(0.01, t.w * footprintScale)
+            trackComp.createObject(footprintTrackNode, {
+                "position": Qt.vector3d((t.x1 + t.x2) * 0.5 * footprintScale, 0.047, (t.y1 + t.y2) * 0.5 * footprintScale),
+                "scale": Qt.vector3d((len + width) / 100.0, 0.0001, width / 100.0),
+                "eulerRotation": Qt.vector3d(0, -Math.atan2(dz, dx) * 180.0 / Math.PI, 0)
+            })
+        }
+    }
+
+    // Komponentlerin 3D modellerini footprint konumlarına göre çizer (seçilemez, kaydedilmez)
+    function syncSceneModels(models) {
+        for (var i = sceneModelsNode.children.length - 1; i >= 0; i--) {
+            sceneModelsNode.children[i].destroy()
+        }
+        if (!models)
+            return
+        for (var j = 0; j < models.length; j++) {
+            var m = models[j]
+            var comp = null
+            var props = {
+                "position": Qt.vector3d(m.posX, m.posY, m.posZ),
+                "scale": Qt.vector3d(m.scaleX, m.scaleY, m.scaleZ),
+                "eulerRotation": Qt.vector3d(m.rotX, m.rotY, m.rotZ),
+                "customColor": m.color || "#ced4da",
+                "pickable": false,
+                "objectName": "scenePart"
+            }
+            if (m.type === "STEP") {
+                comp = stepComp
+                props["stepPath"] = normalizeLocalPath(m.stepFilePath)
+            } else if (m.type === "Cylinder") {
+                comp = cylinderComp
+            } else if (m.type === "Rectangle") {
+                comp = cubeComp
+            } else if (m.type === "Cone") {
+                comp = coneComp
+            } else if (m.type === "Sphere") {
+                comp = sphereComp
+            }
+            if (comp)
+                comp.createObject(sceneModelsNode, props)
         }
     }
 
@@ -277,6 +423,21 @@ function clearAllModels() {
             // Footprint sekmesinden yansıtılan referans pedlerin kapsayıcısı
             Node {
                 id: footprintOverlayNode
+            }
+
+            // Footprint sekmesinden yansıtılan board levhasının kapsayıcısı
+            Node {
+                id: boardOverlayNode
+            }
+
+            // Footprint yollarının (track) kapsayıcısı
+            Node {
+                id: footprintTrackNode
+            }
+
+            // Yerleştirilmiş komponentlerin 3D modellerinin kapsayıcısı (seçilemez)
+            Node {
+                id: sceneModelsNode
             }
         }
     }
@@ -525,6 +686,8 @@ function clearAllModels() {
         Model {
             id: cylModel
             objectName: "draggablePart"
+            property string partType: "Cylinder"
+            property string stepPath: ""
             pickable: true
             property color customColor: "#4fc3f7"
             source: "#Cylinder"
@@ -543,6 +706,8 @@ function clearAllModels() {
         Model {
             id: cubeModel
             objectName: "draggablePart"
+            property string partType: "Rectangle"
+            property string stepPath: ""
             pickable: true
             property color customColor: "#ffbd59"
             source: "#Cube"
@@ -561,6 +726,8 @@ function clearAllModels() {
         Model {
             id: coneModel
             objectName: "draggablePart"
+            property string partType: "Cone"
+            property string stepPath: ""
             pickable: true
             property color customColor: "#81c784"
             source: "#Cone"
@@ -579,6 +746,8 @@ function clearAllModels() {
         Model {
             id: sphereModel
             objectName: "draggablePart"
+            property string partType: "Sphere"
+            property string stepPath: ""
             pickable: true
             property color customColor: "#f06595"
             source: "#Sphere"
@@ -598,6 +767,7 @@ function clearAllModels() {
         Model {
             id: stepModel
             objectName: "draggablePart"
+            property string partType: "STEP"
             pickable: true
             property string stepPath: ""
             property color customColor: "#ced4da"
@@ -627,6 +797,62 @@ function clearAllModels() {
                 baseColor: "#d97706"
                 metalness: 0.85
                 roughness: 0.25
+            }
+        }
+    }
+
+    // Yol (track) şablonu
+    Component {
+        id: trackComp
+        Model {
+            objectName: "scenePart"
+            pickable: false
+            source: "#Cube"
+            materials: PrincipledMaterial {
+                baseColor: "#ffbd59"
+                metalness: 0.85
+                roughness: 0.3
+            }
+        }
+    }
+
+    // Pad deliği şablonu
+    Component {
+        id: padHoleComp
+        Model {
+            objectName: "scenePart"
+            pickable: false
+            source: "#Cylinder"
+            materials: PrincipledMaterial {
+                baseColor: "#0f1720"
+                roughness: 0.9
+            }
+        }
+    }
+
+    // Board şablonları (seçilemez, draggablePart değil; böylece kaydedilmez)
+    Component {
+        id: boardRectComp
+        Model {
+            objectName: "boardPart"
+            pickable: false
+            source: "#Cube"
+            materials: PrincipledMaterial {
+                baseColor: "#0d3b14"
+                roughness: 0.6
+            }
+        }
+    }
+
+    Component {
+        id: boardCylComp
+        Model {
+            objectName: "boardPart"
+            pickable: false
+            source: "#Cylinder"
+            materials: PrincipledMaterial {
+                baseColor: "#0d3b14"
+                roughness: 0.6
             }
         }
     }
