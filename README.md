@@ -57,7 +57,3 @@ PCB Lite is a PCB design tool written in C++ with Qt 6. It combines schematic ca
 - The 3D sheet in the print preview is a snapshot of the current 3D view, so open the 3D tab before printing.
 - Octagonal and rounded-rectangle pads are approximated in the 3D view.
 - The application asks whether to save when closing a project tab, even if nothing has changed, because change tracking is not implemented yet.
-
-## License
-
-No license has been chosen yet. [Add a license here, for example MIT.]
